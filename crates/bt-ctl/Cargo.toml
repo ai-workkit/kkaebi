@@ -12,7 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 bt-core = { version = "0.1.0", path = "../bt-core" }
-rustix = { version = "1", features = ["process"] }
+bt-studio = { version = "0.1.0", path = "../bt-studio" }
+log.workspace = true
+rustix = { version = "1", features = ["process", "termios"] }
 serde_json.workspace = true
 
 [lints]

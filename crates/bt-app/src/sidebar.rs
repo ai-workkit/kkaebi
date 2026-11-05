@@ -11,6 +11,25 @@ pub struct Item {
     pub state: AgentState,
     pub unread: bool,
     pub active: bool,
+    /// b-studio 세션(탭이 아니라 고르면 탭으로 여는 것). 탭 뒤에 "b-studio" 칸으로 따로 그린다
+    pub studio: bool,
+}
+
+/// 항목마다 위쪽 y(픽셀). 그리기와 누르기가 같은 배치를 쓴다
+fn item_tops(items: &[Item], pad: i32, lh: i32) -> Vec<i32> {
+    let mut tops = Vec::with_capacity(items.len());
+    let mut y = pad + HEADER_LINES * lh - lh / 2;
+    let mut seen_studio = false;
+    for item in items {
+        if item.studio && !seen_studio {
+            // "b-studio" 제목 줄
+            seen_studio = true;
+            y += lh + lh / 2;
+        }
+        tops.push(y);
+        y += (ITEM_LINES + 1) * lh;
+    }
+    tops
 }
 
 /// 아래쪽 사용량 한 줄
@@ -97,13 +116,19 @@ pub fn draw(canvas: &mut Canvas, fonts: &mut Fonts, theme: &Theme, items: &[Item
     let max_cells = WIDTH_CELLS as usize - 3;
 
     draw_text(canvas, fonts, pad, pad, "b-terminal", p.dim, true);
-    let count = format!("탭 {}", items.len());
+    let count = format!("탭 {}", items.iter().filter(|i| !i.studio).count());
     let cw = m.width as i32;
     let cx = w as i32 - pad - cw * bt_render::text_cells(&count) as i32;
     draw_text(canvas, fonts, cx, pad, &count, p.dim, false);
 
+    let tops = item_tops(items, pad, lh);
+    if let Some(first) = items.iter().position(|i| i.studio) {
+        let hy = tops[first] - lh - lh / 2;
+        canvas.fill_rect(pad, hy - lh / 4, w - pad as u32 * 2, 1, p.border);
+        draw_text(canvas, fonts, pad, hy, "b-studio", p.dim, true);
+    }
     for (i, item) in items.iter().enumerate() {
-        let y = pad + (HEADER_LINES + i as i32 * (ITEM_LINES + 1)) * lh - lh / 2;
+        let y = tops[i];
         if item.active {
             canvas.fill_rect(0, y - lh / 4, w - 1, (lh * ITEM_LINES + lh / 2) as u32, p.active_bg);
             canvas.fill_rect(
@@ -150,46 +175,34 @@ pub fn draw(canvas: &mut Canvas, fonts: &mut Fonts, theme: &Theme, items: &[Item
         let lines = usage.len() as i32 + 1;
         let top = canvas.height as i32 - pad - lh * lines;
         canvas.fill_rect(pad, top - lh / 2, w - pad as u32 * 2, 1, p.border);
-        draw_text(canvas, fonts, pad, top, "Claude 사용량", p.dim, false);
-        let label_cells = 6;
-        let bar_cells = 11;
+        draw_text(canvas, fonts, pad, top, "구독 사용량", p.dim, false);
+        // 한 줄에: 왼쪽 이름, 오른쪽 "24% · 2시간", 줄 바닥에 사이드바 폭만큼 얇은 막대
+        let full = w as i32 - pad * 2;
         for (i, row) in usage.iter().enumerate() {
             let y = top + lh * (i as i32 + 1);
-            draw_text(
-                canvas,
-                fonts,
-                pad,
-                y,
-                &truncate(&row.label, label_cells),
-                p.text.mix(p.bg, 0.2),
-                false,
-            );
-            let bx = pad + cw * label_cells as i32;
-            let bw = (cw * bar_cells) as u32;
-            let bh = (lh / 3).max(3) as u32;
-            let by = y + (lh - bh as i32) / 2;
-            canvas.fill_rect(bx, by, bw, bh, p.active_bg);
-            let fill = ((bw as f64) * row.percent.clamp(0.0, 100.0) / 100.0).round() as u32;
-            canvas.fill_rect(bx, by, fill, bh, usage_color(row.percent, theme));
-            let pct = format!("{:>3.0}%", row.percent);
-            let px = bx + bw as i32 + cw;
-            let used = draw_text(canvas, fonts, px, y, &pct, p.text, false);
-            if let Some(r) = &row.resets_in {
-                draw_text(canvas, fonts, px + used + cw, y, &truncate(r, 5), p.dim, false);
-            }
+            draw_text(canvas, fonts, pad, y, &truncate(&row.label, 14), p.text.mix(p.bg, 0.2), false);
+            let right = match &row.resets_in {
+                Some(r) => format!("{:.0}% · {r}", row.percent),
+                None => format!("{:.0}%", row.percent),
+            };
+            let rx = w as i32 - pad - cw * bt_render::text_cells(&right) as i32;
+            draw_text(canvas, fonts, rx, y, &right, p.text, false);
+            let bh = (m.stroke * 2).max(2);
+            let by = y + lh - bh as i32 - 1;
+            canvas.fill_rect(pad, by, full as u32, bh, p.active_bg);
+            let fill = ((full as f64) * row.percent.clamp(0.0, 100.0) / 100.0).round() as u32;
+            canvas.fill_rect(pad, by, fill, bh, usage_color(row.percent, theme));
         }
     }
 }
 
 /// 창 좌표 y가 몇 번째 항목인가
-pub fn hit(fonts: &Fonts, pad: i32, y: f64, count: usize) -> Option<usize> {
-    let lh = fonts.metrics().height as f64;
-    let top = pad as f64 + HEADER_LINES as f64 * lh - lh / 2.0 - lh / 4.0;
-    if y < top {
-        return None;
-    }
-    let idx = ((y - top) / (lh * (ITEM_LINES + 1) as f64)).floor() as usize;
-    (idx < count).then_some(idx)
+pub fn hit(fonts: &Fonts, pad: i32, y: f64, items: &[Item]) -> Option<usize> {
+    let lh = fonts.metrics().height as i32;
+    let tops = item_tops(items, pad, lh);
+    let y = y as i32;
+    tops.iter()
+        .position(|&top| y >= top - lh / 4 && y < top + ITEM_LINES * lh + lh / 4)
 }
 
 fn draw_dot(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Rgb) {
@@ -211,6 +224,27 @@ fn draw_dot(canvas: &mut Canvas, cx: i32, cy: i32, r: i32, color: Rgb) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(studio: bool) -> Item {
+        Item {
+            title: String::new(),
+            detail: String::new(),
+            state: AgentState::Idle,
+            unread: false,
+            active: false,
+            studio,
+        }
+    }
+
+    #[test]
+    fn studio_rows_start_below_a_header_line() {
+        let items = vec![item(false), item(false), item(true), item(true)];
+        let tops = item_tops(&items, 10, 20);
+        let step = (ITEM_LINES + 1) * 20;
+        assert_eq!(tops[1] - tops[0], step);
+        assert_eq!(tops[2] - tops[1], step + 30, "b-studio 제목 줄만큼 내려간다");
+        assert_eq!(tops[3] - tops[2], step);
+    }
 
     #[test]
     fn durations_and_colors() {

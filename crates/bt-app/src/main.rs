@@ -6,6 +6,7 @@ mod desktop;
 mod keys;
 mod mouse;
 mod sidebar;
+mod studio;
 
 use bt_term::SpawnOptions;
 use winit::event_loop::EventLoop;

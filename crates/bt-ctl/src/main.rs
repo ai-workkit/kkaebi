@@ -3,6 +3,7 @@
 mod client;
 mod hooks;
 mod statusline;
+mod studio;
 
 use bt_core::proto::{Call, TabInfo, printable};
 use bt_core::{AgentState, WaitReason};
@@ -25,6 +26,9 @@ const USAGE: &str = "사용: btctl <명령> [인자]
   hook codex <JSON>                 Codex notify를 탭 상태로
   setup claude [--write [파일]]      Claude Code 훅 설정 보이기(--write면 설정 파일에 합침)
   setup codex                       Codex notify 설정 보이기
+  studio list                       b-studio 세션 목록
+  studio usage                      b-studio가 모은 계정별 사용량
+  studio attach <세션 id>           b-studio 세션 터미널에 붙기(Ctrl-]로 떼기)
   statusline [-- 기존 명령...]       Claude Code 상태줄: 사용량을 터미널에 보내고 기존 상태줄 출력을 그대로 돌려줌
   setup claude-statusline [--write [파일]]  상태줄을 btctl statusline으로 감싸는 설정
 
@@ -321,9 +325,12 @@ fn run(args: &[String]) -> Result<String, Error> {
     if cmd == "--version" {
         return Ok(format!("btctl {}", env!("CARGO_PKG_VERSION")));
     }
-    // setup은 터미널 없이 된다
+    // setup·studio는 b-terminal 없이 된다(studio는 Ghostty 같은 다른 터미널에서도 쓴다)
     if cmd == "setup" {
         return setup(rest);
+    }
+    if cmd == "studio" {
+        return studio::run(rest).map_err(|e| Error::Client(ClientError::Remote(e)));
     }
     let socket = find_socket()?;
     match cmd.as_str() {

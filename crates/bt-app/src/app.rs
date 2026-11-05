@@ -26,6 +26,8 @@ pub enum UserEvent {
     /// 어떤 탭의 화면이 바뀌었다(여러 번 와도 한 번 그린다)
     Redraw,
     Session(u64, SessionEvent),
+    /// b-studio 소식(연결·목록·사용량)
+    Studio(crate::studio::StudioEvent),
     /// 제어 소켓 요청. 답은 함께 온 통로로 보낸다
     Control(
         bt_core::proto::Request,
@@ -81,6 +83,8 @@ pub struct Tab {
     pub hooked: bool,
     /// 마지막으로 데스크톱 알림을 띄운 때(탭마다 묶는다)
     last_desktop: Option<Instant>,
+    /// 이 탭이 붙어 있는 b-studio 세션(btctl studio attach)
+    pub studio_session: Option<String>,
 }
 
 impl Tab {
@@ -144,6 +148,10 @@ pub struct App {
     control: Option<crate::control::ControlServer>,
     /// 마지막으로 받은 구독 한도 사용량(출처, 창들). #11에서 그린다
     pub usage: Option<(String, Vec<bt_core::proto::UsageWindow>)>,
+    /// b-studio에 붙어 있는가, 세션 목록, 계정별 사용량
+    studio_connected: bool,
+    studio_items: Vec<bt_studio::Item>,
+    studio_accounts: Vec<bt_studio::AccountLimits>,
 }
 
 impl App {
@@ -173,6 +181,9 @@ impl App {
             next_poll: Instant::now(),
             control: None,
             usage: None,
+            studio_connected: false,
+            studio_items: Vec::new(),
+            studio_accounts: Vec::new(),
         }
     }
 
@@ -347,12 +358,13 @@ impl App {
                 .push((bt_core::proto::ENV_SOCKET.into(), c.path.to_string_lossy().into_owned()));
         }
         options.env.push((bt_core::proto::ENV_TAB.into(), id.to_string()));
+        // `btctl studio attach <세션>`이면 그 세션의 탭이다(사이드바를 눌렀든 btctl new로 열었든)
+        let studio_session = attach_target(&options);
         match Session::spawn(options, size, self.config.theme.clone(), self.sink(id)) {
             Ok(session) => {
                 self.tabs.push(Tab {
                     id,
                     session,
-                    title: String::new(),
                     exited: None,
                     fg_name: None,
                     fg_pid: None,
@@ -365,6 +377,12 @@ impl App {
                     cwd: None,
                     hooked: false,
                     last_desktop: None,
+                    title: studio_session
+                        .as_ref()
+                        .and_then(|sid| self.studio_items.iter().find(|it| &it.id == sid))
+                        .map(|it| bt_core::proto::printable(&it.title))
+                        .unwrap_or_default(),
+                    studio_session,
                 });
                 self.active = self.tabs.len() - 1;
                 self.request_redraw();
@@ -478,29 +496,144 @@ impl App {
         }
     }
 
+    /// 사이드바 항목: 탭들, 그 뒤 b-studio 세션(이미 탭으로 연 세션은 탭 쪽에만)
+    fn sidebar_items(&self) -> Vec<sidebar::Item> {
+        let mut items: Vec<sidebar::Item> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                // b-studio 세션 탭은 b-studio가 알려 주는 상태와 설명을 쓴다(그 CLI의 훅은 b-studio가 받는다)
+                let studio = t
+                    .studio_session
+                    .as_ref()
+                    .and_then(|sid| self.studio_items.iter().find(|it| &it.id == sid));
+                sidebar::Item {
+                    title: t.sidebar_title(),
+                    detail: match studio {
+                        Some(it) => bt_core::proto::printable(&crate::studio::item_detail(it)),
+                        None => t.sidebar_detail(),
+                    },
+                    state: studio.map(crate::studio::item_state).unwrap_or(t.state),
+                    unread: t.unread,
+                    active: i == self.active,
+                    studio: false,
+                }
+            })
+            .collect();
+        if self.studio_connected {
+            for it in self.visible_studio_items() {
+                items.push(sidebar::Item {
+                    title: bt_core::proto::printable(&it.title),
+                    detail: bt_core::proto::printable(&crate::studio::item_detail(it)),
+                    state: crate::studio::item_state(it),
+                    unread: false,
+                    active: false,
+                    studio: true,
+                });
+            }
+        }
+        items
+    }
+
+    /// 사이드바에 보일 b-studio 세션(탭으로 연 것과 세션이 아닌 것 빼고)
+    fn visible_studio_items(&self) -> impl Iterator<Item = &bt_studio::Item> {
+        self.studio_items.iter().filter(|it| it.kind == "session").filter(|it| {
+            !self
+                .tabs
+                .iter()
+                .any(|t| t.studio_session.as_deref() == Some(it.id.as_str()))
+        })
+    }
+
+    /// b-studio 세션을 탭으로 연다. 이미 열려 있으면 그 탭으로 간다
+    fn open_studio_session(&mut self, id: String, title: String) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.studio_session.as_deref() == Some(id.as_str()))
+        {
+            self.activate(i);
+            return;
+        }
+        let btctl = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("btctl")))
+            .filter(|p| p.exists())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "btctl".into());
+        let opts = SpawnOptions {
+            program: Some(btctl),
+            args: vec!["studio".into(), "attach".into(), id.clone()],
+            ..Default::default()
+        };
+        if self.open_tab(opts).is_some() {
+            if let Some(t) = self.tabs.last_mut() {
+                t.studio_session = Some(id);
+                t.title = bt_core::proto::printable(&title);
+            }
+        }
+    }
+
     /// 사이드바 아래에 그릴 사용량. 리셋 시각이 지난 창은 버린다(Claude Code도 그 창을 지운다)
     fn usage_rows(&self) -> Vec<sidebar::UsageRow> {
-        let Some((_, windows)) = &self.usage else {
-            return Vec::new();
-        };
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        windows
-            .iter()
+        let statusline = self.usage.iter().flat_map(|(_, windows)| windows.iter());
+        statusline
             .filter(|w| w.resets_at.is_none_or(|r| r > now))
             .map(|w| sidebar::UsageRow {
                 label: match w.kind.as_str() {
-                    "five_hour" => "5시간".into(),
-                    "seven_day" => "주간".into(),
+                    "five_hour" => "Claude 5시간".into(),
+                    "seven_day" => "Claude 주간".into(),
                     "spend_limit" => "지출".into(),
                     other => other.into(),
                 },
                 percent: w.used_percent,
                 resets_in: w.resets_at.map(|r| sidebar::short_duration(r - now)),
             })
+            .chain(self.studio_usage_rows())
             .collect()
+    }
+
+    /// b-studio가 모은 계정별 사용량(5시간·주간). 상태줄로 받은 Claude 값과 겹치면 상태줄 쪽을 쓴다
+    fn studio_usage_rows(&self) -> Vec<sidebar::UsageRow> {
+        let have_claude_statusline = self.usage.is_some();
+        let mut rows = Vec::new();
+        for a in &self.studio_accounts {
+            if have_claude_statusline
+                && a.backend.contains("claude")
+                && self
+                    .studio_accounts
+                    .iter()
+                    .filter(|x| x.backend.contains("claude"))
+                    .count()
+                    == 1
+            {
+                continue;
+            }
+            let who = match a.backend.as_str() {
+                b if b.contains("claude") => "Claude",
+                b if b.contains("codex") => "Codex",
+                b if b.contains("gemini") => "Gemini",
+                _ => "AI",
+            };
+            for w in &a.windows {
+                let kind = match w.kind.as_str() {
+                    "five_hour" => "5시간",
+                    "weekly" => "주간",
+                    _ => continue,
+                };
+                rows.push(sidebar::UsageRow {
+                    label: format!("{who} {kind}"),
+                    percent: w.used_percent,
+                    resets_in: None,
+                });
+            }
+        }
+        rows
     }
 
     /// 훅이 알린 상태. 보고 있지 않은 탭이 기다림·끝남·오류가 되면 안 읽음으로 둔다
@@ -693,19 +826,7 @@ impl App {
         let screen = self.active_tab().map(|t| t.session.snapshot());
         let pad = self.pad();
         let usage_rows = self.usage_rows();
-        let sidebar_items: Option<Vec<sidebar::Item>> = self.sidebar_visible.then(|| {
-            self.tabs
-                .iter()
-                .enumerate()
-                .map(|(i, t)| sidebar::Item {
-                    title: t.sidebar_title(),
-                    detail: t.sidebar_detail(),
-                    state: t.state,
-                    unread: t.unread,
-                    active: i == self.active,
-                })
-                .collect()
-        });
+        let sidebar_items: Option<Vec<sidebar::Item>> = self.sidebar_visible.then(|| self.sidebar_items());
         let title = self
             .active_tab()
             .map(|t| t.title.clone())
@@ -778,6 +899,16 @@ pub fn osc7_is_local(host: &str, path: &std::path::Path) -> bool {
     host_ok && path.is_absolute() && path.is_dir()
 }
 
+/// `btctl studio attach <세션>`을 띄우는 탭이면 그 세션 id
+fn attach_target(o: &SpawnOptions) -> Option<String> {
+    let prog = o.program.as_deref()?;
+    let is_btctl = std::path::Path::new(prog).file_name().is_some_and(|n| n == "btctl");
+    match o.args.as_slice() {
+        [a, b, id, ..] if is_btctl && a == "studio" && b == "attach" => Some(id.clone()),
+        _ => None,
+    }
+}
+
 pub fn to_draw_cells(s: &Screen) -> Vec<DrawCell> {
     s.cells
         .iter()
@@ -848,12 +979,34 @@ impl ApplicationHandler<UserEvent> for App {
         if self.tabs.is_empty() {
             let first = self.first.take().unwrap_or_default();
             self.open_tab(first);
+            crate::studio::start(self.proxy.clone());
         }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Redraw => self.request_redraw(),
+            UserEvent::Studio(ev) => {
+                match ev {
+                    crate::studio::StudioEvent::Connected { api_version } => {
+                        log::info!(
+                            "b-studio에 붙었습니다(apiVersion {})",
+                            api_version
+                                .map(|v| v.to_string())
+                                .unwrap_or_else(|| "없음: 옛 판".into())
+                        );
+                        self.studio_connected = true;
+                    }
+                    crate::studio::StudioEvent::Disconnected(why) => {
+                        log::info!("b-studio와 끊겼습니다: {why}");
+                        self.studio_connected = false;
+                        self.studio_items.clear();
+                    }
+                    crate::studio::StudioEvent::Items(items) => self.studio_items = items,
+                    crate::studio::StudioEvent::Usage(accounts) => self.studio_accounts = accounts,
+                }
+                self.request_redraw();
+            }
             UserEvent::Control(req, reply) => {
                 let resp = self.handle_call(req);
                 let _ = reply.send(resp);
@@ -967,12 +1120,24 @@ impl ApplicationHandler<UserEvent> for App {
                 // 사이드바를 누르면 그 탭으로
                 if (self.cursor_pos.x as u32) < self.sidebar_width() {
                     if state == ElementState::Pressed && button == MouseButton::Left {
+                        let items = self.sidebar_items();
                         let hit = self
                             .fonts
                             .as_ref()
-                            .and_then(|f| sidebar::hit(f, self.pad(), self.cursor_pos.y, self.tabs.len()));
-                        if let Some(i) = hit {
-                            self.activate(i);
+                            .and_then(|f| sidebar::hit(f, self.pad(), self.cursor_pos.y, &items));
+                        match hit {
+                            Some(i) if i < self.tabs.len() => self.activate(i),
+                            Some(i) => {
+                                // b-studio 세션: 탭으로 연다
+                                let picked = self
+                                    .visible_studio_items()
+                                    .nth(i - self.tabs.len())
+                                    .map(|it| (it.id.clone(), it.title.clone()));
+                                if let Some((id, title)) = picked {
+                                    self.open_studio_session(id, title);
+                                }
+                            }
+                            None => {}
                         }
                     }
                     return;
