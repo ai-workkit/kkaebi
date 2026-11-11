@@ -202,7 +202,11 @@ impl Layers {
     ) -> usize {
         if which != Which::Lower && px.is_empty() {
             // 위층이 비었다: 텍스처와 사본을 놓는다. 다시 그리면 새로 만든다(#387)
-            *slot_of(&mut self.lower, &mut self.upper, &mut self.top, which) = None;
+            let slot = slot_of(&mut self.lower, &mut self.upper, &mut self.top, which);
+            if let Some(t) = slot.as_ref() {
+                log::debug!("층 텍스처 놓음: {which:?} {}×{}", t.width, t.height);
+            }
+            *slot = None;
             return 0;
         }
         if w == 0 || h == 0 || px.len() < w as usize * h as usize {
@@ -230,6 +234,14 @@ impl Layers {
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             });
+            log::debug!(
+                "층 텍스처 새로 잡음: {which:?} {w}×{h} {}바이트 (앞 것 {})",
+                w as usize * h as usize * 4,
+                match slot.as_ref() {
+                    Some(t) => format!("{}×{}를 놓음", t.width, t.height),
+                    None => "없음".to_string(),
+                }
+            );
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bt-gpu layer bind group"),

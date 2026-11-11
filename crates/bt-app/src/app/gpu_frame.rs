@@ -65,14 +65,26 @@ impl App {
         let plan = gpu_pace::plan_frame(occluded, gpu.pace_check(now));
         let waiting = self.w.pace_wake.take().is_some();
         match plan {
-            FramePlan::Draw => false,
+            FramePlan::Draw => {
+                if waiting {
+                    log::debug!(
+                        "미룬 프레임: 미룬 뒤 다시 그림(깨우기 기한 전에 다른 요청이 먼저 그리게 했을 수 있다)"
+                    );
+                }
+                false
+            }
             FramePlan::SkipOccluded => {
+                log::debug!("프레임 결정: 가려진 창이라 건너뜀(미룬 프레임 깨우기 있었음={waiting})");
                 self.w.last_frame = None;
                 self.w.layer_key = None;
                 self.w.pace_stats.occluded += 1;
                 true
             }
             FramePlan::Defer(wait) => {
+                log::debug!(
+                    "프레임 결정: 미룸 {:.2}ms (앞서 미룬 것 있었음={waiting})",
+                    wait.as_secs_f64() * 1000.0
+                );
                 self.w.pace_wake = Some(now + wait);
                 if !waiting {
                     self.w.pace_stats.deferred += 1;
@@ -86,6 +98,10 @@ impl App {
     pub(super) fn fire_pace_wakes(&mut self, now: Instant) {
         for w in std::iter::once(&mut self.w).chain(self.others.iter_mut()) {
             if w.pace_wake.is_some_and(|t| t <= now) {
+                log::debug!(
+                    "미룬 프레임 깨우기 발화: 기한보다 {:.2}ms 늦음",
+                    w.pace_wake.map_or(0.0, |t| (now - t).as_secs_f64() * 1000.0)
+                );
                 w.pace_wake = None;
                 if let Some(g) = &w.gfx {
                     g.window.request_redraw();

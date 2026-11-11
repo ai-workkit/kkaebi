@@ -167,6 +167,45 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    /// #447: 미룬 프레임은 `check`가 말한 만큼 뒤에 깨우면 반드시 `Go`다(그 사이 올린 프레임이 없으면).
+    /// 깨운 자리가 다시 `Wait`을 말해 깨우기를 잃는 길이 순수 계산에는 없다는 것을 고정한다
+    #[test]
+    fn a_deferred_frame_is_go_when_woken_after_the_asked_wait() {
+        let t0 = Instant::now();
+        for (depth, interval) in [(1, ms(8)), (1, ms(17)), (2, ms(8)), (3, ms(17))] {
+            let mut p = FramePacer::new(depth, interval);
+            for i in 0..depth as u32 {
+                p.record_present(t0 + ms(i as u64));
+            }
+            let now = t0 + ms(depth as u64);
+            match p.check(now) {
+                PaceDecision::Wait(w) => {
+                    assert!(!w.is_zero(), "깨우기 0은 곧바로 다시 부른다: {depth} {interval:?}");
+                    assert_eq!(p.check(now + w), PaceDecision::Go, "{depth} {interval:?}");
+                    assert!(matches!(
+                        p.check(now + w - Duration::from_nanos(1)),
+                        PaceDecision::Wait(_)
+                    ));
+                }
+                PaceDecision::Go => {}
+            }
+        }
+    }
+
+    /// #447: 얻기에서 막혀 배운 간격(`learned`)이 있어도 같다
+    #[test]
+    fn a_deferred_frame_is_go_when_woken_even_with_a_learned_interval() {
+        let t0 = Instant::now();
+        let mut p = FramePacer::new(1, ms(8));
+        p.record_present_waited(t0, ms(0));
+        p.record_present_waited(t0 + ms(16), ms(5));
+        let now = t0 + ms(17);
+        let PaceDecision::Wait(w) = p.check(now) else {
+            panic!("줄이 찼는데 Go: {:?}", p.check(now));
+        };
+        assert_eq!(p.check(now + w), PaceDecision::Go);
+    }
+
     #[test]
     fn interval_follows_the_reported_refresh_rate() {
         assert_eq!(interval_from_millihertz(Some(120_000)), Duration::from_nanos(8_333_333));

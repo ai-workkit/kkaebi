@@ -946,6 +946,10 @@ pub struct App {
     config: AppConfig,
     proxy: EventLoopProxy<UserEvent>,
     redraw_pending: Arc<AtomicBool>,
+    /// #447 진단: 다시 그리기 요청 로그를 묶으려고 앞서 남긴 부른 자리(줄), 때, 묶은 횟수
+    redraw_log: std::cell::Cell<Option<(u32, Instant, u32)>>,
+    /// #447 진단: about_to_wait가 마지막으로 정한 ControlFlow 종류(0 Wait, 1 WaitUntil)
+    flow_log: u8,
     scale: f64,
     /// 모든 탭의 칸들(탭 순서와 상관없다)
     panes: Vec<Pane>,
@@ -1032,6 +1036,8 @@ impl App {
             config,
             proxy,
             redraw_pending: Arc::new(AtomicBool::new(false)),
+            redraw_log: std::cell::Cell::new(None),
+            flow_log: u8::MAX,
             scale: 1.0,
             panes: Vec::new(),
             next_id: 1,
@@ -2972,10 +2978,41 @@ impl App {
             .map(|i| &self.panes[i])
     }
 
+    #[track_caller]
     fn request_redraw(&self) {
+        self.log_redraw_request("현재 창");
         if let Some(g) = &self.w.gfx {
             g.window.request_redraw();
         }
+    }
+
+    /// #447 진단: 다시 그리기를 요청한 자리(부른 줄)를 debug로 남긴다. 같은 자리가 50ms 안에 또 부르면 묶어서 센다
+    #[track_caller]
+    fn log_redraw_request(&self, which: &str) {
+        if !log::log_enabled!(log::Level::Debug) {
+            return;
+        }
+        let at = std::panic::Location::caller();
+        let now = Instant::now();
+        let prev = self.redraw_log.get();
+        if let Some((line, t, n)) = prev {
+            if line == at.line() && now.duration_since(t) < Duration::from_millis(50) {
+                self.redraw_log.set(Some((line, t, n + 1)));
+                return;
+            }
+        }
+        let merged = prev.map_or(0, |(_, _, n)| n);
+        log::debug!(
+            "다시 그리기 요청({which}): {}:{}{}",
+            at.file(),
+            at.line(),
+            if merged > 0 {
+                format!(" (앞 자리가 50ms 안에 {merged}번 더 불러 묶음)")
+            } else {
+                String::new()
+            }
+        );
+        self.redraw_log.set(Some((at.line(), now, 0)));
     }
 
     fn write_active(&mut self, bytes: &[u8]) {
@@ -5134,7 +5171,9 @@ impl App {
     }
 
     /// 모든 창을 다시 그리게 한다
+    #[track_caller]
     fn request_redraw_all(&self) {
+        self.log_redraw_request("모든 창");
         for w in std::iter::once(&self.w).chain(&self.others) {
             if let Some(g) = &w.gfx {
                 g.window.request_redraw();
@@ -6339,13 +6378,23 @@ impl ApplicationHandler<UserEvent> for App {
         }
         match event {
             WindowEvent::CloseRequested => self.request(Pending::CloseWindow, event_loop),
-            WindowEvent::Resized(_) => self.resize_all(),
+            WindowEvent::Resized(size) => {
+                log::debug!(
+                    "창 크기 바뀜: {}×{}px (배율 {}, 창 {:?})",
+                    size.width,
+                    size.height,
+                    self.scale,
+                    id
+                );
+                self.resize_all()
+            }
             // 다른 화면으로 옮겨 갔을 수 있다. 다시 그리지 않고 올리기만 해 softbuffer가 그 화면의 색 공간을 고르게 한다(#97)
             WindowEvent::Moved(_) => {
                 self.w.force_present = true;
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                log::debug!("창 배율 이벤트: {scale_factor} (지금 {}, 창 {:?})", self.scale, id);
                 // 창을 만든 직후에도 같은 배율로 한 번 오므로 바뀌었을 때만 글꼴을 다시 읽는다
                 if (scale_factor - self.scale).abs() < f64::EPSILON {
                     return;
@@ -6356,6 +6405,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Occluded(occluded) => {
+                log::debug!("창 가림 이벤트: 가려짐={occluded} (창 {:?})", id);
                 self.w.occluded = occluded;
                 self.sync_visibility();
                 // 보이게 되면 가려진 동안 건너뛴 내용을 그린다(GPU 길은 층을 통째로, ADR-038).
@@ -6932,6 +6982,7 @@ impl ApplicationHandler<UserEvent> for App {
                 w.blink_on = !w.blink_on;
                 w.blink_next = now + BLINK;
                 if let Some(g) = &w.gfx {
+                    log::debug!("다시 그리기 요청: 커서 깜빡임(켜짐={})", w.blink_on);
                     g.window.request_redraw();
                 }
             }
@@ -6998,6 +7049,7 @@ impl ApplicationHandler<UserEvent> for App {
             w.shader.wake = next;
             if fire {
                 if let Some(g) = &w.gfx {
+                    log::debug!("다시 그리기 요청: 셰이더 애니메이션 깨우기");
                     g.window.request_redraw();
                 }
             }
@@ -7029,6 +7081,31 @@ impl ApplicationHandler<UserEvent> for App {
             .chain(self.quit_deadline)
             .chain(self.any_window_focused().then_some(self.next_secure_poll))
             .min();
+        // #447 진단: 정한 ControlFlow와 그때 미룬 프레임(pace_wake)이 있는지. 미룬 프레임이 있을 때는 늘, 없을 때는 종류가 바뀔 때만 남긴다
+        let pace_next = std::iter::once(&self.w)
+            .chain(&self.others)
+            .filter_map(|w| w.pace_wake)
+            .min();
+        {
+            let kind = u8::from(deadline.is_some());
+            if pace_next.is_some() || kind != self.flow_log {
+                let at = Instant::now();
+                log::debug!(
+                    "about_to_wait: {} 미룬 프레임 깨우기={}",
+                    match deadline {
+                        None => "Wait".to_string(),
+                        Some(d) if d <= at => "기한 지남(깨운 뒤 Wait/WaitUntil)".to_string(),
+                        Some(d) => format!("WaitUntil +{:.2}ms", (d - at).as_secs_f64() * 1000.0),
+                    },
+                    match pace_next {
+                        None => "없음".to_string(),
+                        Some(t) if t <= at => "기한 지남".to_string(),
+                        Some(t) => format!("+{:.2}ms", (t - at).as_secs_f64() * 1000.0),
+                    }
+                );
+            }
+            self.flow_log = kind;
+        }
         match deadline {
             Some(d) if d <= Instant::now() => {
                 // 깨울 때가 방금 지났을 수 있다: 아래에서 Wait으로 잠들면 미룬 프레임이 영영 안 올라간다

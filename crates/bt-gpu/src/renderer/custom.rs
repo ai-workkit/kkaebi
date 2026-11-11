@@ -660,6 +660,13 @@ impl GpuRenderer {
                     .iter()
                     .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()))
                     .collect();
+                log::debug!(
+                    "셰이더 텍스처 새로 잡음: {}×{} {}장 {}바이트",
+                    size.0,
+                    size.1,
+                    textures.len(),
+                    textures.len() * size.0 as usize * size.1 as usize * 4
+                );
                 chain.pool.push(SharedTex { size, textures, views });
             }
             if chain.regions.iter().any(|r| r.key == p.key && r.size == size) {
@@ -716,6 +723,12 @@ impl GpuRenderer {
         if chain.full {
             chain.scene = None;
         } else if chain.scene.as_ref().is_none_or(|t| t.size != window) {
+            log::debug!(
+                "셰이더 장면 텍스처 새로 잡음: {}×{} {}바이트",
+                window.0,
+                window.1,
+                window.0 as usize * window.1 as usize * 4
+            );
             let texture = texture_2d(
                 &self.device,
                 "bt-gpu custom scene",

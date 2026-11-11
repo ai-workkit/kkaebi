@@ -23,6 +23,12 @@ pub(super) struct WindowSurface {
     pacer: FramePacer,
     /// 창이 보이는지 아는 것. 모르거나 가려졌으면 층을 올리기 전에 그림판부터 얻어 본다(ADR-038)
     visibility: SurfaceVisibility,
+    /// surface를 설정한 횟수(#447 진단: debug 로그에서 몇 번째 설정인지 보려고)
+    configures: u32,
+    /// `get_current_texture`를 부른 횟수(#447 진단)
+    acquires: u64,
+    /// 올린(`present`) 프레임 순번(#447 진단: 그림판 텍스처는 구분할 주소가 없어 이 순번으로 프레임을 가른다)
+    presented: u64,
 }
 
 /// `present`의 결과
@@ -139,7 +145,7 @@ impl GpuRenderer {
             alpha_mode,
             view_formats: vec![],
         };
-        let me = Self::build(
+        let mut me = Self::build(
             adapter,
             format,
             1024,
@@ -150,10 +156,21 @@ impl GpuRenderer {
                 transparent,
                 pacer: FramePacer::new(frame_latency as usize, DEFAULT_REFRESH),
                 visibility: SurfaceVisibility::default(),
+                configures: 0,
+                acquires: 0,
+                presented: 0,
             }),
         )?;
-        if let Some(w) = &me.window {
+        if let Some(w) = me.window.as_mut() {
             w.surface.configure(&me.device, &w.config);
+            w.configures += 1;
+            log::debug!(
+                "surface 설정 #{}: 까닭=처음, 크기 {}×{}, 지연 {}",
+                w.configures,
+                w.config.width,
+                w.config.height,
+                w.config.desired_maximum_frame_latency
+            );
         }
         log::info!("GPU 창 길: {} ({format:?}, {alpha_mode:?})", me.adapter_name());
         Some(me)
@@ -220,7 +237,23 @@ impl GpuRenderer {
             // Fifo에서 여기서 화면 주사율을 기다릴 수 있어 따로 잰다(ADR-037). 앱이 `pace_check`로 미리 피한다(ADR-038)
             let t_acquire = Instant::now();
             let acquired = win.surface.get_current_texture();
-            *acquire_ms += t_acquire.elapsed().as_secs_f64() * 1000.0;
+            let took = t_acquire.elapsed().as_secs_f64() * 1000.0;
+            *acquire_ms += took;
+            win.acquires += 1;
+            log::debug!(
+                "surface 얻기 #{} (시도 {attempt}): {} {took:.2}ms, 올린 프레임 {}장째까지",
+                win.acquires,
+                match &acquired {
+                    wgpu::CurrentSurfaceTexture::Success(_) => "Success",
+                    wgpu::CurrentSurfaceTexture::Suboptimal(_) => "Suboptimal",
+                    wgpu::CurrentSurfaceTexture::Outdated => "Outdated",
+                    wgpu::CurrentSurfaceTexture::Lost => "Lost",
+                    wgpu::CurrentSurfaceTexture::Occluded => "Occluded",
+                    wgpu::CurrentSurfaceTexture::Timeout => "Timeout",
+                    wgpu::CurrentSurfaceTexture::Validation => "Validation",
+                },
+                win.presented
+            );
             match acquired {
                 wgpu::CurrentSurfaceTexture::Success(f) => return Ok(f),
                 wgpu::CurrentSurfaceTexture::Suboptimal(f) => {
@@ -229,6 +262,13 @@ impl GpuRenderer {
                 }
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost if attempt == 0 => {
                     win.surface.configure(&self.device, &win.config);
+                    win.configures += 1;
+                    log::debug!(
+                        "surface 설정 #{}: 까닭=얻기가 Outdated/Lost, 크기 {}×{}",
+                        win.configures,
+                        win.config.width,
+                        win.config.height
+                    );
                 }
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                     return Err("surface를 다시 설정해도 얻지 못했다");
@@ -244,6 +284,7 @@ impl GpuRenderer {
     /// 올리지 못한 프레임을 마친다. 보이는지 아는 것을 고친다
     fn skipped(&mut self, reason: &'static str) -> PresentOutcome {
         if let Some(w) = self.window.as_mut() {
+            log::debug!("올리지 못함: {reason} (올린 프레임 {}장째까지)", w.presented);
             w.visibility = w.visibility.after(false, reason == OCCLUDED);
         }
         PresentOutcome::Skipped(reason)
@@ -292,10 +333,22 @@ impl GpuRenderer {
             return PresentOutcome::Skipped("창 surface가 없다");
         };
         if (win.config.width, win.config.height) != size || win.stale {
+            let why = match ((win.config.width, win.config.height) != size, win.stale) {
+                (true, true) => "크기 바뀜 + 다시 설정 표시(Suboptimal·보기 꼴)",
+                (true, false) => "크기 바뀜",
+                _ => "다시 설정 표시(Suboptimal·보기 꼴)",
+            };
             win.config.width = size.0;
             win.config.height = size.1;
             win.stale = false;
             win.surface.configure(&self.device, &win.config);
+            win.configures += 1;
+            log::debug!(
+                "surface 설정 #{}: 까닭={why}, 크기 {}×{}",
+                win.configures,
+                size.0,
+                size.1
+            );
         }
         let mut acquire_ms = 0.0;
         let probe = win.visibility.probe_before_upload();
@@ -317,6 +370,7 @@ impl GpuRenderer {
             },
         };
         let t_encode = Instant::now();
+        let frame_size = (frame.texture.width(), frame.texture.height());
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let srgb = self.frame_srgb_view(&frame.texture);
         let cbs = self.encode_frame(&view, srgb.as_ref());
@@ -332,6 +386,13 @@ impl GpuRenderer {
         self.timings.submit_ms = submit_ms;
         self.timings.gpu_ms = t.elapsed().as_secs_f64() * 1000.0;
         if let Some(w) = self.window.as_mut() {
+            w.presented += 1;
+            log::debug!(
+                "올림 #{}: 그림판 {}×{}, 얻기 {acquire_ms:.2}ms",
+                w.presented,
+                frame_size.0,
+                frame_size.1
+            );
             w.visibility = w.visibility.after(true, false);
             w.pacer
                 .record_present_waited(Instant::now(), Duration::from_secs_f64(acquire_ms / 1000.0));
