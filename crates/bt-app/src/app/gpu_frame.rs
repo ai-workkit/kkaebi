@@ -50,6 +50,19 @@ pub(super) struct GpuFrame<'a> {
     pub proxy: Option<std::path::PathBuf>,
 }
 
+/// 실험 E23: `BT_E23_FULL` 로그를 한 번만
+static E23_FULL_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 실험 E23: GPU 프레임 순번(그리기 순서, 로그용)
+static E23_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 실험 E23: 한 줄의 앞 40자(제어 문자는 지운다)
+fn e23_row(s: &bt_term::Screen, row: usize) -> String {
+    if row >= s.rows {
+        return String::new();
+    }
+    s.row_text(row).chars().filter(|c| !c.is_control()).take(40).collect()
+}
+
 impl App {
     /// `redraw`의 맨 앞에서 부른다. 참이면 이번 그리기는 하지 않는다(ADR-038).
     /// 가려진 창은 아무것도 그리지 않고 앞 프레임 기억을 지워, 보이게 되면 층을 통째로 다시 그리게 한다.
@@ -102,10 +115,53 @@ impl App {
         }
     }
 
+    /// 실험 E23(측정용 debug 로그): 장면을 만들 칸의 `view` 맨 위 두 줄과, 같은 때 엔진(`Session`)을 다시 떠 본 맨 위 두 줄.
+    /// 셸 글이 찍히므로 `RUST_LOG=b_terminal::e23=debug`일 때만 남긴다
+    fn e23_log_views(&self, views: &[PaneView]) {
+        let seq = E23_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        for v in views {
+            let engine = self.pane_index(v.id).map(|i| {
+                let mut s = self.panes[i].session.snapshot();
+                s.crop_columns(self.panes[i].session.size().cols as usize);
+                s
+            });
+            let top = |s: &bt_term::Screen| format!("{:?} | {:?}", e23_row(s, 0), e23_row(s, 1));
+            let cur = |s: &bt_term::Screen| e23_row(s, s.cursor.row);
+            log::debug!(
+                target: "b_terminal::e23",
+                "E23 view 프레임 {seq} 칸 {} 맨 위 두 줄(view): {} / 엔진: {} / 커서 줄(view, 줄 {}): {:?} / 엔진: {:?} / 같은가: {}",
+                v.id,
+                top(&v.screen),
+                engine.as_ref().map_or_else(|| "(칸 없음)".into(), top),
+                v.screen.cursor.row,
+                cur(&v.screen),
+                engine.as_ref().map(cur),
+                engine.as_ref().is_some_and(|e| e.cells == v.screen.cells)
+            );
+        }
+    }
+
     pub(super) fn redraw_gpu(&mut self, f: GpuFrame<'_>) {
         let started = Instant::now();
         let theme = self.config.theme.clone();
         let scale = self.scale;
+        let e23_full = self
+            .w
+            .gfx
+            .as_ref()
+            .and_then(|g| g.gpu.as_ref())
+            .is_some_and(|g| g.e23().full);
+        if e23_full {
+            // 실험 E23 FULL: 앞 프레임 기억을 지워 늘 통째로 그린다(가려진 창 처리와 같은 길)
+            self.w.last_frame = None;
+            self.w.layer_key = None;
+            if !E23_FULL_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                log::info!("E23 FULL: 프레임마다 앞 프레임 기억을 지우고 통째로 그린다");
+            }
+        }
+        if log::log_enabled!(target: "b_terminal::e23", log::Level::Debug) {
+            self.e23_log_views(f.views);
+        }
         let Some(gfx) = self.w.gfx.as_mut() else { return };
         let Some(mut fonts) = self.w.fonts.parts_mut() else {
             return;

@@ -196,6 +196,8 @@ pub struct E23Switches {
     pub fifo_idle: bool,
     /// `BT_E23_POLL_WAIT=1`: `Immediate`에서 올린 뒤 GPU가 그 명령을 마칠 때까지 기다린다
     pub poll_wait: bool,
+    /// `BT_E23_FULL=1`: 프레임마다 앱의 앞 프레임 기억을 지워 늘 통째로 그린다(가려진 창 처리와 같은 길)
+    pub full: bool,
 }
 
 fn flag(value: Option<&str>) -> bool {
@@ -223,7 +225,12 @@ pub fn parse_represent(value: Option<&str>) -> Option<Represent> {
 
 impl E23Switches {
     /// 스위치 값(없으면 `None`)에서 만든다. 환경과 떨어져 시험하려고 나눴다
-    pub fn from_values(represent: Option<&str>, fifo_idle: Option<&str>, poll_wait: Option<&str>) -> Self {
+    pub fn from_values(
+        represent: Option<&str>,
+        fifo_idle: Option<&str>,
+        poll_wait: Option<&str>,
+        full: Option<&str>,
+    ) -> Self {
         let fifo_idle = flag(fifo_idle);
         let represent = parse_represent(represent).or_else(|| {
             fifo_idle.then_some(Represent {
@@ -235,6 +242,7 @@ impl E23Switches {
             represent,
             fifo_idle,
             poll_wait: flag(poll_wait),
+            full: flag(full),
         }
     }
 
@@ -245,11 +253,12 @@ impl E23Switches {
             get("BT_E23_REPRESENT").as_deref(),
             get("BT_E23_FIFO_IDLE").as_deref(),
             get("BT_E23_POLL_WAIT").as_deref(),
+            get("BT_E23_FULL").as_deref(),
         )
     }
 
     pub fn any(&self) -> bool {
-        self.represent.is_some() || self.poll_wait
+        self.represent.is_some() || self.poll_wait || self.full
     }
 }
 
@@ -543,9 +552,16 @@ mod tests {
     }
     #[test]
     fn e23_switches_default_to_off() {
-        let s = E23Switches::from_values(None, None, None);
+        let s = E23Switches::from_values(None, None, None, None);
         assert_eq!(s, E23Switches::default());
         assert!(!s.any());
+    }
+
+    #[test]
+    fn e23_full_is_a_flag() {
+        assert!(E23Switches::from_values(None, None, None, Some("1")).full);
+        assert!(E23Switches::from_values(None, None, None, Some("1")).any());
+        assert!(!E23Switches::from_values(None, None, None, Some("0")).full);
     }
 
     #[test]
@@ -572,7 +588,7 @@ mod tests {
 
     #[test]
     fn e23_fifo_idle_alone_means_one_represent() {
-        let s = E23Switches::from_values(None, Some("1"), None);
+        let s = E23Switches::from_values(None, Some("1"), None, None);
         assert_eq!(
             s.represent,
             Some(Represent {
@@ -581,9 +597,9 @@ mod tests {
             })
         );
         assert!(s.fifo_idle);
-        let s = E23Switches::from_values(Some("4,8"), Some("1"), None);
+        let s = E23Switches::from_values(Some("4,8"), Some("1"), None, None);
         assert_eq!(s.represent, Some(Represent { times: 4, delay: ms(8) }));
-        assert!(!E23Switches::from_values(None, Some("0"), None).fifo_idle);
+        assert!(!E23Switches::from_values(None, Some("0"), None, None).fifo_idle);
     }
 
     #[test]
