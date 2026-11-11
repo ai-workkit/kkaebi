@@ -91,6 +91,14 @@ impl App {
                     g.window.request_redraw();
                 }
             }
+            if w.represent.fire(now) {
+                // 실험 E23: 새 프레임 없이 같은 내용을 한 번 더 올린다
+                log::info!("E23 REPRESENT: 마지막 프레임을 다시 올린다");
+                w.force_present = true;
+                if let Some(g) = &w.gfx {
+                    g.window.request_redraw();
+                }
+            }
         }
     }
 
@@ -523,6 +531,8 @@ impl App {
                 );
                 gpu.set_shader_regions(&regions);
             }
+            // 실험 E23 FIFO_IDLE: 새 프레임은 `Immediate`로, 다시 올리는 프레임만 `Fifo`로
+            gpu.e23_set_idle_sync(self.w.represent.is_repeating());
             outcome = Some(gpu.present_layers(&mut fonts.all(), (sw, sh), layers, top, &panes));
         }
         let end = Instant::now();
@@ -541,6 +551,17 @@ impl App {
             self.w.proxy_icon = proxy;
         }
         let Some(outcome) = outcome else { return };
+        // 실험 E23(#451): 올렸으면 다시 올릴 때를 예약하고, 못 올렸으면 예약을 지운다
+        if matches!(outcome, bt_gpu::PresentOutcome::Presented) {
+            let rule = gpu.e23().represent;
+            self.w.represent.on_present(
+                rule,
+                Instant::now(),
+                gpu.is_immediate() || self.w.represent.is_repeating(),
+            );
+        } else {
+            self.w.represent.cancel();
+        }
         if matches!(outcome, bt_gpu::PresentOutcome::Skipped(_)) {
             // 올리지 못했으니 층이 올라갔는지 믿을 수 없다. 다음 프레임에 층을 통째로 다시 그려 넘긴다
             // (가려진 창에서는 층을 올리기 전에 돌아오므로 올라가지 않았다, ADR-038)

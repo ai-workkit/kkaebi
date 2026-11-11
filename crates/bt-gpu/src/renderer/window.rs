@@ -6,7 +6,7 @@ use bt_render::Fonts;
 
 use super::{GpuRenderer, LayerUpdate, PaneDraw, pick_adapter, srgb_twin, srgb_view_of};
 use crate::pacing::{
-    DEFAULT_REFRESH, FramePacer, PaceDecision, SurfaceVisibility, frame_latency_from_env, surface_latency,
+    DEFAULT_REFRESH, E23Switches, FramePacer, PaceDecision, SurfaceVisibility, frame_latency_from_env, surface_latency,
 };
 use bt_core::AlphaBlending;
 
@@ -25,6 +25,12 @@ pub(super) struct WindowSurface {
     pacer: FramePacer,
     /// 창이 보이는지 아는 것. 모르거나 가려졌으면 층을 올리기 전에 그림판부터 얻어 본다(ADR-038)
     visibility: SurfaceVisibility,
+    /// 실험 E23(#451) 스위치. 환경 변수는 창을 열 때 한 번 읽는다
+    e23: E23Switches,
+    /// `BT_E23_FIFO_IDLE`로 지금 `Fifo`로 바꿔 둔 상태(원래는 `Immediate`)
+    e23_fifo_now: bool,
+    /// `BT_E23_POLL_WAIT` 로그를 남겼다
+    e23_poll_logged: bool,
 }
 
 /// `present`의 결과
@@ -128,6 +134,11 @@ impl GpuRenderer {
             "줄 깊이 {frame_latency}, surface 지연 {surface_latency}(그림판 최대 {}장)",
             surface_latency + 1
         );
+        log::info!("창 surface가 주는 올리기 방식: {:?}", caps.present_modes);
+        let e23 = E23Switches::from_env();
+        if e23.any() {
+            log::info!("실험 E23 스위치 켜짐: {e23:?}");
+        }
         let (present_mode, vsync_warning) = present_mode_for(vsync, &caps.present_modes);
         if let Some(why) = vsync_warning {
             log::warn!("{why}: {:?}", caps.present_modes);
@@ -157,6 +168,9 @@ impl GpuRenderer {
                 transparent,
                 pacer: FramePacer::new(frame_latency as usize, DEFAULT_REFRESH),
                 visibility: SurfaceVisibility::default(),
+                e23,
+                e23_fifo_now: false,
+                e23_poll_logged: false,
             }),
         )?;
         if let Some(w) = &me.window {
@@ -216,6 +230,40 @@ impl GpuRenderer {
             .as_ref()
             .filter(|w| pacing_applies(w.config.present_mode))
             .map_or(PaceDecision::Go, |w| w.pacer.check(now))
+    }
+
+    /// 실험 E23 스위치(창 길이 아니면 모두 꺼짐)
+    pub fn e23(&self) -> E23Switches {
+        self.window.as_ref().map(|w| w.e23).unwrap_or_default()
+    }
+
+    /// 지금 올리기 방식이 `Immediate`인가(`BT_E23_FIFO_IDLE`로 잠깐 `Fifo`가 된 것은 `Immediate`로 보지 않는다)
+    pub fn is_immediate(&self) -> bool {
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.config.present_mode == wgpu::PresentMode::Immediate)
+    }
+
+    /// `BT_E23_FIFO_IDLE`: `Immediate`로 연 창의 surface를 잠깐 `Fifo`로 바꾸거나(`true`) 되돌린다(`false`).
+    /// 스위치가 꺼져 있거나 이미 그 상태거나 원래 `Immediate`가 아니면 아무것도 하지 않는다
+    pub fn e23_set_idle_sync(&mut self, idle: bool) {
+        let device = &self.device;
+        let Some(w) = self.window.as_mut() else { return };
+        if !w.e23.fifo_idle || w.e23_fifo_now == idle {
+            return;
+        }
+        let want = if idle {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::Immediate
+        };
+        if w.config.present_mode == want || (idle && w.config.present_mode != wgpu::PresentMode::Immediate) {
+            return;
+        }
+        w.config.present_mode = want;
+        w.surface.configure(device, &w.config);
+        w.e23_fifo_now = idle;
+        log::info!("E23 FIFO_IDLE: surface를 {want:?}로 바꿨다");
     }
 
     /// 그림판 하나를 얻는다. `Outdated`·`Lost`는 한 번 다시 설정하고 다시 얻는다. 얻는 데 든 시간을 `acquire_ms`에 더한다
@@ -333,6 +381,15 @@ impl GpuRenderer {
         let submit_ms = t_submit.elapsed().as_secs_f64() * 1000.0;
         let t_present = Instant::now();
         self.queue.present(frame);
+        if let Some(w) = self.window.as_mut() {
+            if w.e23.poll_wait && w.config.present_mode == wgpu::PresentMode::Immediate {
+                if !w.e23_poll_logged {
+                    w.e23_poll_logged = true;
+                    log::info!("E23 POLL_WAIT: 올린 뒤 GPU가 마칠 때까지 기다린다");
+                }
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            }
+        }
         self.timings.present_ms = t_present.elapsed().as_secs_f64() * 1000.0;
         self.timings.acquire_ms = acquire_ms;
         self.timings.encode_ms = encode_ms;

@@ -866,6 +866,8 @@ struct Win {
     occluded: bool,
     /// GPU 길(ADR-038): 그림판 얻기가 막힐 것 같아 미룬 프레임을 다시 그릴 때
     pace_wake: Option<Instant>,
+    /// 실험 E23(#451): `Immediate`에서 마지막 프레임을 다시 올릴 예약
+    represent: bt_gpu::pacing::RepresentState,
     /// 사용자 셰이더(#376): 시간·커서·초점과 애니메이션 깨우기. 셰이더를 다시 걸면 새로 만든다
     shader: shader_inputs::ShaderState,
     /// GPU 길: 앞 프레임의 층 입력. 같으면 층을 그리지도 견주지도 않는다
@@ -927,6 +929,7 @@ impl Win {
             proxy_icon: None,
             occluded: false,
             pace_wake: None,
+            represent: Default::default(),
             shader: Default::default(),
             layer_key: None,
             pace_stats: Default::default(),
@@ -7023,7 +7026,7 @@ impl ApplicationHandler<UserEvent> for App {
             .chain(
                 std::iter::once(&self.w)
                     .chain(&self.others)
-                    .filter_map(|w| w.pace_wake)
+                    .filter_map(|w| w.pace_wake.into_iter().chain(w.represent.due()).min())
                     .min(),
             )
             .chain(self.quit_deadline)

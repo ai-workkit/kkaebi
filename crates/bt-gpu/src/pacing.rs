@@ -170,6 +170,140 @@ impl SurfaceVisibility {
     }
 }
 
+// ---- 실험 E23(#451): `Immediate`에서 마지막 프레임이 화면에 붙지 않는 일의 후보 고침. 환경 변수 스위치로만 켠다 ----
+
+/// 스위치가 없을 때 다시 올리는 간격(화면 한 장 간격쯤)
+const E23_DEFAULT_DELAY: Duration = Duration::from_millis(16);
+/// 다시 올리기 횟수의 상한(잘못된 값이 프레임을 끝없이 올리지 않게)
+const E23_MAX_TIMES: u32 = 20;
+
+/// 마지막으로 올린 뒤 같은 내용을 다시 올리는 규칙
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Represent {
+    /// 새 프레임을 올릴 때마다 다시 올릴 횟수
+    pub times: u32,
+    /// 올린 뒤 다시 올리기까지 기다리는 시간
+    pub delay: Duration,
+}
+
+/// 실험 E23 스위치 모음. 환경 변수는 `E23Switches::from_env`가 한 번만 읽는다
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct E23Switches {
+    /// `BT_E23_REPRESENT=횟수[,밀리초]`: `Immediate`에서 올린 뒤 새 프레임이 없으면 같은 내용을 다시 올린다(기본 간격 16ms)
+    pub represent: Option<Represent>,
+    /// `BT_E23_FIFO_IDLE=1`: 다시 올릴 때만 surface를 `Fifo`(화면 갱신 맞춤)로 바꿔 올리고, 다음 새 프레임 앞에서 `Immediate`로 돌린다.
+    /// `BT_E23_REPRESENT`가 없으면 1번, 16ms로 쓴다
+    pub fifo_idle: bool,
+    /// `BT_E23_POLL_WAIT=1`: `Immediate`에서 올린 뒤 GPU가 그 명령을 마칠 때까지 기다린다
+    pub poll_wait: bool,
+}
+
+fn flag(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1" | "true" | "on"))
+}
+
+/// `횟수[,밀리초]`를 읽는다. 횟수는 1~20, 밀리초는 1~1000이고, 그 밖이면 없는 것으로 본다
+pub fn parse_represent(value: Option<&str>) -> Option<Represent> {
+    let v = value?.trim();
+    let (n, ms) = match v.split_once(',') {
+        Some((n, ms)) => (n, Some(ms)),
+        None => (v, None),
+    };
+    let times = n
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|t| (1..=E23_MAX_TIMES).contains(t))?;
+    let delay = match ms {
+        None => E23_DEFAULT_DELAY,
+        Some(ms) => Duration::from_millis(ms.trim().parse::<u64>().ok().filter(|m| (1..=1000).contains(m))?),
+    };
+    Some(Represent { times, delay })
+}
+
+impl E23Switches {
+    /// 스위치 값(없으면 `None`)에서 만든다. 환경과 떨어져 시험하려고 나눴다
+    pub fn from_values(represent: Option<&str>, fifo_idle: Option<&str>, poll_wait: Option<&str>) -> Self {
+        let fifo_idle = flag(fifo_idle);
+        let represent = parse_represent(represent).or_else(|| {
+            fifo_idle.then_some(Represent {
+                times: 1,
+                delay: E23_DEFAULT_DELAY,
+            })
+        });
+        Self {
+            represent,
+            fifo_idle,
+            poll_wait: flag(poll_wait),
+        }
+    }
+
+    /// 환경 변수를 읽는 유일한 자리
+    pub fn from_env() -> Self {
+        let get = |k: &str| std::env::var(k).ok();
+        Self::from_values(
+            get("BT_E23_REPRESENT").as_deref(),
+            get("BT_E23_FIFO_IDLE").as_deref(),
+            get("BT_E23_POLL_WAIT").as_deref(),
+        )
+    }
+
+    pub fn any(&self) -> bool {
+        self.represent.is_some() || self.poll_wait
+    }
+}
+
+/// 창 하나의 다시 올리기 예약. 새 프레임을 올리면 횟수를 채우고 `delay` 뒤로 예약하며, 때가 되면 한 번 깨워 `times`번까지 이어 간다
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepresentState {
+    left: u32,
+    due: Option<Instant>,
+    /// 깨워서 그리는 중이다(그 프레임은 새 프레임이 아니므로 횟수를 채우지 않는다)
+    repeating: bool,
+}
+
+impl RepresentState {
+    /// 창에 한 장 올렸다. `immediate`가 아니면(`Fifo`) 예약하지 않는다
+    pub fn on_present(&mut self, rule: Option<Represent>, now: Instant, immediate: bool) {
+        let Some(rule) = rule.filter(|_| immediate) else {
+            *self = Self::default();
+            return;
+        };
+        if self.repeating {
+            self.repeating = false;
+        } else {
+            self.left = rule.times;
+        }
+        self.due = (self.left > 0).then(|| now + rule.delay);
+    }
+
+    /// 올리지 못했다(가려짐 등). 예약을 지운다
+    pub fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 깨울 때. 때가 됐으면 참을 돌려주고 한 번 쓴 것으로 센다
+    pub fn fire(&mut self, now: Instant) -> bool {
+        if self.due.is_some_and(|d| d <= now) {
+            self.due = None;
+            self.left = self.left.saturating_sub(1);
+            self.repeating = true;
+            return true;
+        }
+        false
+    }
+
+    /// 깨울 때(이벤트 루프의 기한 계산용)
+    pub fn due(&self) -> Option<Instant> {
+        self.due
+    }
+
+    /// 지금 그리는 프레임이 깨워서 그리는 것인가
+    pub fn is_repeating(&self) -> bool {
+        self.repeating
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +540,122 @@ mod tests {
         assert_eq!(p.interval(), ms(8));
         p.set_interval(ms(16));
         assert_eq!(p.interval(), ms(16));
+    }
+    #[test]
+    fn e23_switches_default_to_off() {
+        let s = E23Switches::from_values(None, None, None);
+        assert_eq!(s, E23Switches::default());
+        assert!(!s.any());
+    }
+
+    #[test]
+    fn e23_represent_parses_times_and_delay() {
+        assert_eq!(
+            parse_represent(Some("3")),
+            Some(Represent {
+                times: 3,
+                delay: ms(16)
+            })
+        );
+        assert_eq!(
+            parse_represent(Some(" 2 , 40 ")),
+            Some(Represent {
+                times: 2,
+                delay: ms(40)
+            })
+        );
+        for bad in ["", "0", "21", "x", "2,0", "2,abc", "2,5000"] {
+            assert_eq!(parse_represent(Some(bad)), None, "{bad:?}");
+        }
+        assert_eq!(parse_represent(None), None);
+    }
+
+    #[test]
+    fn e23_fifo_idle_alone_means_one_represent() {
+        let s = E23Switches::from_values(None, Some("1"), None);
+        assert_eq!(
+            s.represent,
+            Some(Represent {
+                times: 1,
+                delay: ms(16)
+            })
+        );
+        assert!(s.fifo_idle);
+        let s = E23Switches::from_values(Some("4,8"), Some("1"), None);
+        assert_eq!(s.represent, Some(Represent { times: 4, delay: ms(8) }));
+        assert!(!E23Switches::from_values(None, Some("0"), None).fifo_idle);
+    }
+
+    #[test]
+    fn represent_fires_times_then_stops() {
+        let rule = Some(Represent {
+            times: 2,
+            delay: ms(16),
+        });
+        let t0 = Instant::now();
+        let mut st = RepresentState::default();
+        st.on_present(rule, t0, true);
+        assert_eq!(st.due(), Some(t0 + ms(16)));
+        assert!(!st.fire(t0 + ms(15)), "때 전에는 깨우지 않는다");
+        assert!(st.fire(t0 + ms(16)));
+        assert!(st.is_repeating());
+        st.on_present(rule, t0 + ms(17), true);
+        assert_eq!(st.due(), Some(t0 + ms(33)), "다시 올린 뒤 한 번 더");
+        assert!(st.fire(t0 + ms(33)));
+        st.on_present(rule, t0 + ms(34), true);
+        assert_eq!(st.due(), None, "횟수를 다 썼다");
+        assert!(!st.is_repeating());
+    }
+
+    #[test]
+    fn a_new_frame_refills_the_count() {
+        let rule = Some(Represent {
+            times: 2,
+            delay: ms(16),
+        });
+        let t0 = Instant::now();
+        let mut st = RepresentState::default();
+        st.on_present(rule, t0, true);
+        assert!(st.fire(t0 + ms(16)));
+        st.on_present(rule, t0 + ms(17), true);
+        // 새 프레임이 오면 다시 2번
+        st.on_present(rule, t0 + ms(20), true);
+        assert!(st.fire(t0 + ms(40)));
+        st.on_present(rule, t0 + ms(41), true);
+        assert!(st.due().is_some());
+    }
+
+    #[test]
+    fn represent_is_not_scheduled_without_the_switch_or_on_fifo() {
+        let t0 = Instant::now();
+        let mut st = RepresentState::default();
+        st.on_present(None, t0, true);
+        assert_eq!(st.due(), None);
+        st.on_present(
+            Some(Represent {
+                times: 1,
+                delay: ms(16),
+            }),
+            t0,
+            false,
+        );
+        assert_eq!(st.due(), None);
+    }
+
+    #[test]
+    fn skipped_frame_cancels_represent() {
+        let t0 = Instant::now();
+        let mut st = RepresentState::default();
+        st.on_present(
+            Some(Represent {
+                times: 3,
+                delay: ms(16),
+            }),
+            t0,
+            true,
+        );
+        assert!(st.fire(t0 + ms(16)));
+        st.cancel();
+        assert_eq!(st, RepresentState::default());
     }
 }
