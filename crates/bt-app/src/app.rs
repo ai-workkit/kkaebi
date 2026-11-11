@@ -6938,6 +6938,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // 미뤄 둔 GPU 프레임을 다시 그릴 때가 됐다(ADR-038)
         self.fire_pace_wakes(now);
+        self.fire_idle_shrinks(now);
         // 기한이 지난 닫은 칸·탭은 이때 떨어뜨린다(셸이 SIGHUP을 받는다, #164)
         drop(self.undo.expire(now));
         drop(self.redo.expire(now));
@@ -7026,6 +7027,7 @@ impl ApplicationHandler<UserEvent> for App {
                     .filter_map(|w| w.pace_wake)
                     .min(),
             )
+            .chain(self.idle_shrink_deadline())
             .chain(self.quit_deadline)
             .chain(self.any_window_focused().then_some(self.next_secure_poll))
             .min();

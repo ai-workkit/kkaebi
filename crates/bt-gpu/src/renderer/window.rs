@@ -6,7 +6,8 @@ use bt_render::Fonts;
 
 use super::{GpuRenderer, LayerUpdate, PaneDraw, pick_adapter, srgb_twin, srgb_view_of};
 use crate::pacing::{
-    DEFAULT_REFRESH, FramePacer, PaceDecision, SurfaceVisibility, frame_latency_from_env, surface_latency,
+    DEFAULT_REFRESH, FramePacer, IdleShrink, PaceDecision, SurfaceVisibility, frame_latency_from_env,
+    idle_shrink_from_env, surface_latency,
 };
 use bt_core::AlphaBlending;
 
@@ -25,6 +26,8 @@ pub(super) struct WindowSurface {
     pacer: FramePacer,
     /// 창이 보이는지 아는 것. 모르거나 가려졌으면 층을 올리기 전에 그림판부터 얻어 본다(ADR-038)
     visibility: SurfaceVisibility,
+    /// 실험 E24(#455): 한가하면 surface 지연을 1로 줄이는 결정. `config.desired_maximum_frame_latency`는 늘 이것이 정한다
+    idle: IdleShrink,
 }
 
 /// `present`의 결과
@@ -128,6 +131,15 @@ impl GpuRenderer {
             "줄 깊이 {frame_latency}, surface 지연 {surface_latency}(그림판 최대 {}장)",
             surface_latency + 1
         );
+        // 실험 E24(#455): 스위치를 읽는 유일한 자리
+        let idle_after = idle_shrink_from_env(std::env::var("BT_E24_IDLE_SHRINK").ok().as_deref());
+        let idle = IdleShrink::new(idle_after, surface_latency);
+        if let (Some(after), true) = (idle_after, idle.enabled()) {
+            log::info!(
+                "E24 켜짐: 마지막 올림 뒤 {}ms 한가하면 surface 지연 1로",
+                after.as_millis()
+            );
+        }
         let (present_mode, vsync_warning) = present_mode_for(vsync, &caps.present_modes);
         if let Some(why) = vsync_warning {
             log::warn!("{why}: {:?}", caps.present_modes);
@@ -157,6 +169,7 @@ impl GpuRenderer {
                 transparent,
                 pacer: FramePacer::new(frame_latency as usize, DEFAULT_REFRESH),
                 visibility: SurfaceVisibility::default(),
+                idle,
             }),
         )?;
         if let Some(w) = &me.window {
@@ -216,6 +229,28 @@ impl GpuRenderer {
             .as_ref()
             .filter(|w| pacing_applies(w.config.present_mode))
             .map_or(PaceDecision::Go, |w| w.pacer.check(now))
+    }
+
+    /// 실험 E24(#455): 앱이 깨어나야 할 때(마지막 올림 + 한가한 시간). 꺼짐·가려짐·이미 줄임이면 없다
+    pub fn idle_shrink_deadline(&self) -> Option<Instant> {
+        let w = self.window.as_ref()?;
+        w.idle.deadline(w.visibility == SurfaceVisibility::Visible)
+    }
+
+    /// 실험 E24(#455): 한가한 시간이 지났으면 surface 지연을 1로 줄여 다시 설정한다. 줄였으면 참
+    pub fn idle_shrink_tick(&mut self, now: Instant) -> bool {
+        let Some(win) = self.window.as_mut() else { return false };
+        if !win.idle.poll(now, win.visibility == SurfaceVisibility::Visible) {
+            return false;
+        }
+        win.config.desired_maximum_frame_latency = win.idle.latency();
+        let t = Instant::now();
+        win.surface.configure(&self.device, &win.config);
+        log::info!(
+            "E24 한가: surface 지연 1로(그림판 최대 2장) ({:.2}ms)",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+        true
     }
 
     /// 그림판 하나를 얻는다. `Outdated`·`Lost`는 한 번 다시 설정하고 다시 얻는다. 얻는 데 든 시간을 `acquire_ms`에 더한다
@@ -298,11 +333,24 @@ impl GpuRenderer {
         let Some(win) = self.window.as_mut() else {
             return PresentOutcome::Skipped("창 surface가 없다");
         };
-        if (win.config.width, win.config.height) != size || win.stale {
+        // E24: 줄인 상태면 그림판을 얻기 전에 보통 지연으로 되돌려 다시 설정한다(크기 바뀜과 겹치면 한 번에)
+        let restored = win.idle.restore(Instant::now());
+        if restored {
+            win.config.desired_maximum_frame_latency = win.idle.latency();
+        }
+        if (win.config.width, win.config.height) != size || win.stale || restored {
             win.config.width = size.0;
             win.config.height = size.1;
             win.stale = false;
+            let t_conf = Instant::now();
             win.surface.configure(&self.device, &win.config);
+            if restored {
+                log::info!(
+                    "E24 다시: surface 지연 {}로({:.2}ms)",
+                    win.config.desired_maximum_frame_latency,
+                    t_conf.elapsed().as_secs_f64() * 1000.0
+                );
+            }
         }
         let mut acquire_ms = 0.0;
         let probe = win.visibility.probe_before_upload();
@@ -340,6 +388,7 @@ impl GpuRenderer {
         self.timings.gpu_ms = t.elapsed().as_secs_f64() * 1000.0;
         if let Some(w) = self.window.as_mut() {
             w.visibility = w.visibility.after(true, false);
+            w.idle.record_present(Instant::now());
             w.pacer
                 .record_present_waited(Instant::now(), Duration::from_secs_f64(acquire_ms / 1000.0));
         }

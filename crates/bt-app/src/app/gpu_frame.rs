@@ -94,6 +94,23 @@ impl App {
         }
     }
 
+    /// 실험 E24(#455): 한가해진 GPU 창이 깨어날 가장 이른 때
+    pub(super) fn idle_shrink_deadline(&self) -> Option<Instant> {
+        std::iter::once(&self.w)
+            .chain(&self.others)
+            .filter_map(|w| w.gfx.as_ref()?.gpu.as_ref()?.idle_shrink_deadline())
+            .min()
+    }
+
+    /// 실험 E24(#455): 한가한 시간이 지난 창의 surface 지연을 줄인다
+    pub(super) fn fire_idle_shrinks(&mut self, now: Instant) {
+        for w in std::iter::once(&mut self.w).chain(self.others.iter_mut()) {
+            if let Some(gpu) = w.gfx.as_mut().and_then(|g| g.gpu.as_mut()) {
+                gpu.idle_shrink_tick(now);
+            }
+        }
+    }
+
     pub(super) fn redraw_gpu(&mut self, f: GpuFrame<'_>) {
         let started = Instant::now();
         let theme = self.config.theme.clone();

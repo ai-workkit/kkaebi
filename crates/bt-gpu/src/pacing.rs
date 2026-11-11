@@ -170,6 +170,80 @@ impl SurfaceVisibility {
     }
 }
 
+/// 실험 E24(#455): `BT_E24_IDLE_SHRINK=밀리초`(100~60000)에서 한가함으로 보는 시간을 읽는다. 없거나 그 밖이면 꺼짐
+pub fn idle_shrink_from_env(value: Option<&str>) -> Option<Duration> {
+    let ms = value?.trim().parse::<u64>().ok()?;
+    (100..=60_000).contains(&ms).then(|| Duration::from_millis(ms))
+}
+
+/// 실험 E24(#455): 한가한 창은 surface 지연을 1로 줄이고(그림판 최대 2장), 다음 프레임 앞에서 보통 값으로 되돌리는 결정.
+/// 창·GPU 없이 시험하려고 시계와 보임 여부를 인자로 받는다
+#[derive(Debug, Clone)]
+pub struct IdleShrink {
+    after: Option<Duration>,
+    normal: u32,
+    shrunk: bool,
+    last_present: Option<Instant>,
+}
+
+impl IdleShrink {
+    /// `after`가 없으면 꺼짐. `normal`은 보통 때 surface 지연(1이면 줄일 것이 없다)
+    pub fn new(after: Option<Duration>, normal: u32) -> Self {
+        Self {
+            after,
+            normal,
+            shrunk: false,
+            last_present: None,
+        }
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.after.is_some() && self.normal > 1
+    }
+
+    /// 지금 surface에 청할 지연
+    pub fn latency(&self) -> u32 {
+        if self.shrunk { 1 } else { self.normal }
+    }
+
+    pub fn is_shrunk(&self) -> bool {
+        self.shrunk
+    }
+
+    pub fn record_present(&mut self, at: Instant) {
+        self.last_present = Some(at);
+    }
+
+    /// 앱이 깨어나야 할 때. 꺼짐·이미 줄임·가려짐·올린 적 없음이면 없다
+    pub fn deadline(&self, visible: bool) -> Option<Instant> {
+        if !self.enabled() || self.shrunk || !visible {
+            return None;
+        }
+        Some(self.last_present? + self.after?)
+    }
+
+    /// 줄일 때가 됐으면 참(그리고 줄인 상태로 옮긴다). 호출한 쪽이 `surface.configure`를 한다
+    pub fn poll(&mut self, now: Instant, visible: bool) -> bool {
+        match self.deadline(visible) {
+            Some(d) if d <= now => {
+                self.shrunk = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// 줄인 상태면 보통으로 돌리고 참. 한가함 시계는 `now`부터 다시 잰다
+    pub fn restore(&mut self, now: Instant) -> bool {
+        if !self.shrunk {
+            return false;
+        }
+        self.shrunk = false;
+        self.last_present = Some(now);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +480,89 @@ mod tests {
         assert_eq!(p.interval(), ms(8));
         p.set_interval(ms(16));
         assert_eq!(p.interval(), ms(16));
+    }
+
+    #[test]
+    fn idle_shrink_env_accepts_100_to_60000_ms_only() {
+        assert_eq!(idle_shrink_from_env(Some("1000")), Some(ms(1000)));
+        assert_eq!(idle_shrink_from_env(Some(" 100\n")), Some(ms(100)));
+        assert_eq!(idle_shrink_from_env(Some("60000")), Some(ms(60000)));
+        for v in [
+            None,
+            Some(""),
+            Some("99"),
+            Some("60001"),
+            Some("0"),
+            Some("-5"),
+            Some("abc"),
+            Some("1.5"),
+        ] {
+            assert_eq!(idle_shrink_from_env(v), None, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn idle_shrink_off_never_shrinks() {
+        let t0 = Instant::now();
+        let mut s = IdleShrink::new(None, 2);
+        s.record_present(t0);
+        assert!(!s.enabled());
+        assert_eq!(s.deadline(true), None);
+        assert!(!s.poll(t0 + ms(999_999), true));
+        assert_eq!(s.latency(), 2);
+    }
+
+    #[test]
+    fn idle_shrink_needs_a_normal_latency_above_one() {
+        let t0 = Instant::now();
+        let mut s = IdleShrink::new(Some(ms(1000)), 1);
+        s.record_present(t0);
+        assert!(!s.enabled());
+        assert_eq!(s.deadline(true), None);
+        assert!(!s.poll(t0 + ms(5000), true));
+    }
+
+    #[test]
+    fn idle_shrink_waits_for_the_idle_time_after_the_last_present() {
+        let t0 = Instant::now();
+        let mut s = IdleShrink::new(Some(ms(1000)), 2);
+        assert_eq!(s.deadline(true), None, "올린 적이 없으면 깨울 때가 없다");
+        s.record_present(t0);
+        assert_eq!(s.deadline(true), Some(t0 + ms(1000)));
+        assert!(!s.poll(t0 + ms(999), true));
+        // 새로 올리면 시계가 다시 간다
+        s.record_present(t0 + ms(900));
+        assert_eq!(s.deadline(true), Some(t0 + ms(1900)));
+        assert!(!s.poll(t0 + ms(1500), true));
+        assert!(s.poll(t0 + ms(1900), true));
+        assert!(s.is_shrunk());
+        assert_eq!(s.latency(), 1);
+    }
+
+    #[test]
+    fn idle_shrink_does_nothing_when_hidden_or_already_shrunk() {
+        let t0 = Instant::now();
+        let mut s = IdleShrink::new(Some(ms(1000)), 2);
+        s.record_present(t0);
+        assert_eq!(s.deadline(false), None);
+        assert!(!s.poll(t0 + ms(5000), false), "가려진 창은 줄이지 않는다");
+        assert!(s.poll(t0 + ms(5000), true));
+        assert_eq!(s.deadline(true), None, "이미 줄였다");
+        assert!(!s.poll(t0 + ms(9000), true));
+    }
+
+    #[test]
+    fn idle_shrink_restores_once_and_restarts_the_clock() {
+        let t0 = Instant::now();
+        let mut s = IdleShrink::new(Some(ms(1000)), 2);
+        assert!(!s.restore(t0), "줄이지 않았으면 되돌릴 것이 없다");
+        s.record_present(t0);
+        assert!(s.poll(t0 + ms(1000), true));
+        assert!(s.restore(t0 + ms(2000)));
+        assert!(!s.is_shrunk());
+        assert_eq!(s.latency(), 2);
+        assert!(!s.restore(t0 + ms(2001)));
+        // 올리지 못한 채여도 되돌린 때부터 다시 잰다
+        assert_eq!(s.deadline(true), Some(t0 + ms(3000)));
     }
 }
