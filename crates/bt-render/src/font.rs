@@ -508,7 +508,7 @@ impl Font {
                     hi = hi.max(b.max.y);
                 }
             }
-            (hi > lo).then(|| (hi - lo) / REF)
+            (hi > lo).then_some((hi - lo) / REF)
         } else {
             None
         };
