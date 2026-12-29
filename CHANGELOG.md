@@ -4,7 +4,7 @@
 
 ## [아직 릴리스하지 않음]
 
-- 저장소와 Homebrew tap·Scoop 버킷을 `ai-workkit` 조직으로 옮겼습니다(2026-12-23에 `dj258255`에서 옮겼고, 2026-12-29에 조직 이름이 `ai-workkit`으로 바뀜). 새로 설치할 때는 `brew tap ai-workkit/tap`입니다. Scoop은 그대로 써도 되고, 그 전에 Homebrew로 받았으면 한 번만 `brew trust --tap ai-workkit/tap`이 필요합니다(Homebrew가 tap 이름을 바꾸고 새 이름은 믿는 tap이 아님, #1221). 새 판 확인·릴리스 노트 주소도 새 주소를 씁니다(#1219).
+- 저장소와 Homebrew tap·Scoop 버킷을 `ai-workkit` 조직으로 옮겼습니다(2026-12-23에 `dj258255`에서 옮겼고, 2026-12-29에 조직 이름이 `ai-workkit`으로 바뀜). 새로 설치할 때는 `brew tap ai-workkit/tap`입니다. 옛 주소로 받은 Scoop 버킷은 지우고 새 주소로 다시 더하세요. 그 전에 Homebrew로 받았으면 한 번만 `brew trust --tap ai-workkit/tap`이 필요합니다(Homebrew가 tap 이름을 바꾸고 새 이름은 믿는 tap이 아님, #1221). 새 판 확인·릴리스 노트 주소도 새 주소를 씁니다(#1219).
 
 ## [0.141.0] - 2026-12-18
 

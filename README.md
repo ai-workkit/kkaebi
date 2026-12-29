@@ -68,7 +68,7 @@ brew install --cask kkaebi      # brew install kkaebi 도 같습니다
 - `/Applications/Kkaebi.app`에 들어가고 `kkaebi`·`btctl` 명령도 연결됩니다. Launchpad·Spotlight·Alfred에서 찾을 수 있습니다.
 - 처음 두 줄(tap 추가·신뢰 등록)이 필요합니다. 공식 Homebrew 목록은 저장소 인지도 기준을 넘어야 들어갈 수 있어 아직 우리 tap에 있습니다([docs/release-macos.md](docs/release-macos.md)).
 - 올리기: `brew upgrade --cask kkaebi`(설정 `auto-update = download`면 새 판을 미리 받아 둡니다).
-- 2026-12-29에 조직 이름이 `ai-workkit`으로 바뀌었습니다(저장소는 2026-12-23에 `dj258255`에서 옮겨 왔습니다). 옛 주소로 받은 Scoop 버킷은 그대로 써도 됩니다(GitHub가 넘겨 줍니다). 그 전에 Homebrew로 설치했으면 tap 이름이 `ai-workkit/tap`으로 바뀌고 새 이름은 믿는 tap이 아니라서 `brew upgrade --cask kkaebi`가 거절되니, 한 번만 `brew trust --tap ai-workkit/tap`을 하세요(#1221).
+- 2026-12-29에 조직 이름이 `ai-workkit`으로 바뀌었습니다(저장소는 2026-12-23에 `dj258255`에서 옮겨 왔습니다). 옛 주소로 받은 Scoop 버킷은 새 주소로 한 번 바꾸세요: `scoop bucket rm kkaebi` 뒤 `scoop bucket add kkaebi https://github.com/ai-workkit/scoop-bucket`. 옛 조직 이름을 다른 사람이 쓰게 되면 넘김이 끊깁니다. 그 전에 Homebrew로 설치했으면 tap 이름이 `ai-workkit/tap`으로 바뀌고 새 이름은 믿는 tap이 아니라서 `brew upgrade --cask kkaebi`가 거절되니, 한 번만 `brew trust --tap ai-workkit/tap`을 하세요(#1221).
 - 0.136.0까지 있던 소스 빌드 formula(`kkaebi`)는 없앴습니다. 깔아 두었다면 `brew uninstall --formula kkaebi` 뒤 위 명령으로 깝니다.
 
 ### macOS — Homebrew 없이
