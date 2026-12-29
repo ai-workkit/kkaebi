@@ -12,4 +12,4 @@ kkaebi.exe 안에 들어 있어 따로 둘 폴더가 없습니다.
 받은 파일 확인(PowerShell): Get-FileHash .\kkaebi-<판>-windows-x86_64.zip -Algorithm SHA256
   (결과를 같은 이름의 .sha256 파일과 견줍니다)
 설정 파일: %APPDATA%\kkaebi\config (설정 열기 단축키를 누르면 메모장으로 열립니다)
-문서: https://github.com/dj258255/kkaebi
+문서: https://github.com/ai-workkit/kkaebi
