@@ -412,16 +412,50 @@ pub fn check_min_os(min: Option<&str>, os: &str) -> Result<(), String> {
     }
 }
 
-/// 눌러서 시작한 업데이트가 준비됐을 때 스스로 다시 시작해도 되는가. 누른 창을 앞에서 그대로 보고 있고
-/// 알림 창이 열려 있으며 다른 확인 막대가 없을 때만. 아니면 알약으로 두고 사람이 누르기를 기다린다
-pub fn may_auto_restart<W: PartialEq>(
-    asked_in: &W,
-    watching: Option<&W>,
-    focused: bool,
-    dialog_open: bool,
-    bar_open: bool,
-) -> bool {
-    watching == Some(asked_in) && focused && dialog_open && !bar_open
+/// 마지막으로 보던 창과, 보던 창이 바뀐 횟수. 값은 여기 메서드로만 바뀌어 옮겨 간 것을 빠뜨리지 않는다
+#[derive(Debug)]
+pub struct FocusTrail<W> {
+    window: Option<W>,
+    moves: u64,
+}
+
+impl<W> Default for FocusTrail<W> {
+    fn default() -> Self {
+        Self { window: None, moves: 0 }
+    }
+}
+
+impl<W: Copy + PartialEq> FocusTrail<W> {
+    pub fn get(&self) -> Option<W> {
+        self.window
+    }
+
+    pub fn set(&mut self, window: Option<W>) {
+        if self.window != window {
+            self.window = window;
+            self.moves += 1;
+        }
+    }
+
+    pub fn focus(&mut self, window: W) {
+        self.set(Some(window));
+    }
+
+    /// 지금까지 옮겨 간 횟수. 나중에 `stayed`에 준다
+    pub fn mark(&self) -> u64 {
+        self.moves
+    }
+
+    /// `mark` 뒤로 `window`를 벗어난 적이 없는가(다녀온 것도 벗어난 것)
+    pub fn stayed(&self, window: W, mark: u64) -> bool {
+        self.window == Some(window) && self.moves == mark
+    }
+}
+
+/// 눌러서 시작한 업데이트가 준비됐을 때 스스로 하는 일. 누른 창을 앞에서 벗어난 적 없이 보고 있고 알림 창이
+/// 열려 있으며 다른 확인 막대가 없을 때만 다시 시작한다. 아니면 알약으로 두고 사람이 누르기를 기다린다
+pub fn ready_action(stayed: bool, focused: bool, dialog_open: bool, bar_open: bool) -> Option<DialogAction> {
+    (stayed && focused && dialog_open && !bar_open).then_some(DialogAction::AutoRelaunch)
 }
 
 /// 준비한 사본의 `Info.plist`: 우리 앱이고, 알린 판이며, 지금 판보다 높다
@@ -532,6 +566,8 @@ pub enum DialogAction {
     /// 설치 시작(실패 뒤 다시 시도 포함)
     Install,
     Relaunch,
+    /// 준비가 끝나 사람이 누르지 않고 하는 다시 시작
+    AutoRelaunch,
     OpenPage,
     Later,
     Skip,
@@ -852,23 +888,29 @@ mod tests {
     }
 
     #[test]
-    fn 누른_창을_그대로_보고_있을_때만_스스로_다시_시작한다() {
-        let ok = may_auto_restart(&1, Some(&1), true, true, false);
-        assert!(ok);
-        assert!(
-            !may_auto_restart(&1, Some(&2), true, true, false),
-            "다른 창을 보고 있다"
-        );
-        assert!(!may_auto_restart(&1, None, true, true, false));
-        assert!(
-            !may_auto_restart(&1, Some(&1), false, true, false),
-            "다른 앱을 쓰고 있다"
-        );
-        assert!(!may_auto_restart(&1, Some(&1), true, false, false), "알림 창을 닫았다");
-        assert!(
-            !may_auto_restart(&1, Some(&1), true, true, true),
-            "다른 확인 막대가 있다"
-        );
+    fn 누른_창을_벗어난_적이_없을_때만_스스로_다시_시작한다() {
+        let mut trail = FocusTrail::default();
+        trail.focus(1);
+        let mark = trail.mark();
+        // 다른 앱에 다녀오는 것은 창을 옮긴 것이 아니다
+        trail.focus(1);
+        assert!(trail.stayed(1, mark));
+        trail.focus(2);
+        assert!(!trail.stayed(1, mark), "다른 창을 보고 있다");
+        trail.focus(1);
+        assert_eq!(trail.get(), Some(1));
+        assert!(!trail.stayed(1, mark), "다녀왔다: 그 창에 쓰던 줄이 있을 수 있다");
+        trail.set(None);
+        assert!(!trail.stayed(1, trail.mark()));
+    }
+
+    #[test]
+    fn 스스로_하는_다시_시작은_조건이_모두_맞아야_한다() {
+        assert_eq!(ready_action(true, true, true, false), Some(DialogAction::AutoRelaunch));
+        assert_eq!(ready_action(false, true, true, false), None, "창을 벗어났다");
+        assert_eq!(ready_action(true, false, true, false), None, "다른 앱을 쓰고 있다");
+        assert_eq!(ready_action(true, true, false, false), None, "알림 창을 닫았다");
+        assert_eq!(ready_action(true, true, true, true), None, "다른 확인 막대가 있다");
     }
 
     #[test]

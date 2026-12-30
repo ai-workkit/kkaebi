@@ -50,6 +50,8 @@ pub struct Tools {
     work_root: PathBuf,
     /// `curl`(자체 상한) 밖의 명령 하나가 쓸 수 있는 시간
     limit: Duration,
+    /// 끝낼 때 교체하며 돌리는 명령의 상한. 사람이 종료를 기다리므로 짧다
+    exit_limit: Duration,
 }
 
 impl Tools {
@@ -65,6 +67,7 @@ impl Tools {
             sw_vers: "/usr/bin/sw_vers".into(),
             work_root: std::env::temp_dir(),
             limit: Duration::from_secs(120),
+            exit_limit: Duration::from_secs(15),
         }
     }
 }
@@ -116,6 +119,9 @@ mod imp {
     use std::process::{Command, Output, Stdio};
     use std::sync::mpsc::Receiver;
     use std::time::Instant;
+
+    /// SIGINT를 보낸 뒤 스스로 끝나기를 기다리는 시간
+    const INT_GRACE: Duration = Duration::from_secs(3);
 
     use rustix::fs::{Access, CWD, FlockOperation, RenameFlags};
 
@@ -186,8 +192,7 @@ mod imp {
                 break status;
             }
             if start.elapsed() >= limit {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child, INT_GRACE);
                 log::warn!("업데이트: {name}이(가) {limit:?} 안에 끝나지 않아 끝냈습니다");
                 return Err(format!("{name}이(가) 시간 안에 끝나지 않았습니다"));
             }
@@ -200,6 +205,23 @@ mod imp {
             stdout: read(stdout),
             stderr: read(stderr),
         })
+    }
+
+    /// 먼저 SIGINT로 끝내 보고 안 끝나면 SIGKILL. `hdiutil attach`를 SIGKILL로 끊으면 `diskimages-helper`가
+    /// 남고, SIGINT면 스스로 거둔다(#1234)
+    pub(super) fn stop(child: &mut std::process::Child, grace: Duration) {
+        let pid = rustix::process::Pid::from_child(child);
+        if rustix::process::kill_process(pid, rustix::process::Signal::INT).is_ok() {
+            let asked = Instant::now();
+            while asked.elapsed() < grace {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// 성공해야 하는 명령. 실패하면 `what`을 이유로 하고 출력은 로그에 남긴다
@@ -429,6 +451,10 @@ mod imp {
 
     /// 교체. 실패하면 전 앱이 그대로이고 이유를 다음 실행에 남긴다
     pub fn apply(tools: &Tools, prepared: Prepared, current: &str, state_dir: &Path) -> Result<(), String> {
+        let tools = &Tools {
+            limit: tools.limit.min(tools.exit_limit),
+            ..tools.clone()
+        };
         let result = swap(tools, &prepared, current);
         match &result {
             Ok(()) => log::info!("업데이트: {}을(를) 적용했습니다", prepared.version),
@@ -649,6 +675,7 @@ mod tests {
             sw_vers: bin.join("sw_vers"),
             work_root: root.join("tmp"),
             limit: Duration::from_secs(30),
+            exit_limit: Duration::from_secs(30),
         };
         let state = root.join("state");
         Fix {
@@ -926,27 +953,75 @@ mod tests {
         assert!(f.prepare(&f.release()).is_ok());
     }
 
+    // 아래 두 시험은 시계가 아니라 결과로 가른다: 상한에서 끊지 않으면 `sleep`이 성공해 그 오류가 나지 않는다.
+    // 새로 쓴 스크립트의 첫 실행은 바쁜 컴퓨터에서 몇 초가 걸린다. 다른 가짜 명령이 상한에 먼저 걸리지 않게
+    // 넉넉한 상한으로 한 번 돌려 둔 뒤 대상만 바꾸고 상한을 줄인다
     #[test]
     fn 확인_명령이_멈추면_시간_상한에서_끊고_전_앱을_둔다() {
         for tool in ["codesign", "spctl"] {
             let mut f = fix(&format!("hang-{tool}"));
-            f.tools.limit = Duration::from_secs(1);
-            script(&f.root.join("bin").join(tool), "exec sleep 20");
-            let start = std::time::Instant::now();
-            f.rejected(&f.release(), "시간 안에");
-            assert!(
-                start.elapsed() < Duration::from_secs(10),
-                "{tool}: {:?}",
-                start.elapsed()
-            );
+            discard(&f.tools, f.prepare(&f.release()).unwrap());
+            f.tools.limit = Duration::from_secs(8);
+            script(&f.root.join("bin").join(tool), "exec sleep 120");
+            f.rejected(&f.release(), &format!("{tool}이(가) 시간 안에"));
         }
         // 교체 직전 확인이 멈춰도 바꾸지 않는다
         let mut f = fix("hang-apply");
         let p = f.prepare(&f.release()).unwrap();
-        f.tools.limit = Duration::from_secs(1);
-        script(&f.tools.codesign, "exec sleep 20");
-        assert!(apply(&f.tools, p, CURRENT, &f.state).unwrap_err().contains("시간 안에"));
+        f.tools.limit = Duration::from_secs(8);
+        script(&f.tools.codesign, "exec sleep 120");
+        let why = apply(&f.tools, p, CURRENT, &f.state).unwrap_err();
+        assert!(why.contains("codesign이(가) 시간 안에"), "{why}");
         assert_eq!(f.installed(), CURRENT);
+    }
+
+    #[test]
+    fn 끝낼_때는_더_짧은_상한으로_끊는다() {
+        assert_eq!(Tools::system().exit_limit, Duration::from_secs(15));
+        let mut f = fix("exit-limit");
+        let p = f.prepare(&f.release()).unwrap();
+        // 받는 동안의 상한은 `sleep`보다 길게 둔다: 끊겼다면 끝낼 때의 상한이 끊은 것이다
+        f.tools.limit = Duration::from_secs(600);
+        f.tools.exit_limit = Duration::from_secs(8);
+        script(&f.tools.codesign, "exec sleep 120");
+        let why = apply(&f.tools, p, CURRENT, &f.state).unwrap_err();
+        assert!(why.contains("codesign이(가) 시간 안에"), "{why}");
+        assert_eq!(f.installed(), CURRENT);
+    }
+
+    /// 신호를 `on_int`로 다루는 명령을 띄우고, 다룰 준비가 됐다는 표시가 생긴 뒤에 돌려준다. `sh`는 SIGINT를
+    /// 무시한 채 뜨면 `trap`을 걸 수 없어 `perl`로 쓴다
+    fn ready_child(tag: &str, on_int: &str) -> std::process::Child {
+        let dir = std::env::temp_dir().join(format!("bt-selfupdate-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tool, ready) = (dir.join("tool"), dir.join("ready"));
+        std::fs::write(
+            &tool,
+            format!(
+                "#!/usr/bin/perl\n$SIG{{INT}} = {on_int};\nopen(my $f, '>', $ARGV[0]) or die; close $f;\nsleep 120;\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new(&tool).arg(&ready).spawn().unwrap();
+        while !ready.exists() {
+            assert!(child.try_wait().unwrap().is_none(), "준비 전에 끝났다");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        child
+    }
+
+    #[test]
+    fn 상한에서는_sigint를_먼저_보내고_무시하면_끊는다() {
+        use std::os::unix::process::ExitStatusExt;
+        let mut child = ready_child("int", "sub { exit 42 }");
+        imp::stop(&mut child, Duration::from_secs(60));
+        assert_eq!(child.wait().unwrap().code(), Some(42), "SIGINT를 받지 못했다");
+        let mut child = ready_child("int-ignored", "'IGNORE'");
+        imp::stop(&mut child, Duration::from_secs(1));
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
     }
 
     #[test]
