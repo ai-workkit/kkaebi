@@ -76,8 +76,19 @@ pub struct Prepared {
     pub target: PathBuf,
     staging: PathBuf,
     pub version: String,
-    /// 열린 파일이 닫히면 잠금이 풀린다
-    _lock: std::fs::File,
+    _lock: Lock,
+}
+
+/// 업데이트 잠금. 닫기만 기다리지 않고 놓을 때 직접 푼다: 다른 스레드가 띄우는 명령이 `exec` 하기 전까지
+/// 같은 열린 파일을 물고 있어, 닫기만으로는 잠깐 잠긴 채로 남는다
+#[derive(Debug)]
+struct Lock(std::fs::File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let _ = rustix::fs::flock(&self.0, rustix::fs::FlockOperation::Unlock);
+    }
 }
 
 /// 준비 결과를 창 이벤트로 넘긴다(이벤트는 복제할 수 있어야 해서 한 번만 꺼내는 상자에 담는다)
@@ -209,7 +220,7 @@ mod imp {
         ($($a:expr),* $(,)?) => { &[$(AsRef::<std::ffi::OsStr>::as_ref(&$a)),*] };
     }
 
-    fn lock(state_dir: &Path) -> Result<File, Error> {
+    fn lock(state_dir: &Path) -> Result<Lock, Error> {
         let fail = |e: std::io::Error| Error::Failed(format!("업데이트 잠금을 만들지 못했습니다: {e}"));
         std::fs::create_dir_all(state_dir).map_err(fail)?;
         let file = File::options()
@@ -219,7 +230,7 @@ mod imp {
             .open(state_dir.join(LOCK_FILE))
             .map_err(fail)?;
         match rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(Lock(file)),
             Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::Busy),
             Err(e) => Err(fail(e.into())),
         }
@@ -853,6 +864,16 @@ mod tests {
         assert_eq!(f.prepare(&f.release()).unwrap_err(), Error::Busy);
         cleanup(&f.tools, &f.state);
         assert!(first.staging.is_dir(), "준비 중인 폴더는 다른 쪽이 지우지 않는다");
+        discard(&f.tools, first);
+        assert!(f.prepare(&f.release()).is_ok());
+    }
+
+    #[test]
+    fn 띄운_명령이_잠금_파일을_물고_있어도_놓으면_풀린다() {
+        let f = fix("inherit");
+        let first = f.prepare(&f.release()).unwrap();
+        // fork와 exec 사이의 자식이 든 것과 같은, 같은 열린 파일의 다른 서술자
+        let _inherited = first._lock.0.try_clone().unwrap();
         discard(&f.tools, first);
         assert!(f.prepare(&f.release()).is_ok());
     }
