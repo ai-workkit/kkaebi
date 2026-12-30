@@ -29,7 +29,7 @@ impl App {
             g.window.set_visible(false);
         } else {
             self.place_panel(event_loop, true);
-            self.last_focused = Some(id);
+            self.last_focused.focus(id);
         }
     }
 
@@ -120,7 +120,7 @@ impl App {
         }
         if let Some(id) = main {
             self.switch_to(id);
-            self.last_focused = Some(id);
+            self.last_focused.focus(id);
         }
     }
 }

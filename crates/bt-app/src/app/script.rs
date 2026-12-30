@@ -381,7 +381,7 @@ impl App {
             })
             .collect();
         let ids: Vec<u64> = windows.iter().map(|w| w.id).collect();
-        let front = front_window_id(self.last_focused.map(u64::from), self.w.id().map(u64::from), &ids);
+        let front = front_window_id(self.last_focused.get().map(u64::from), self.w.id().map(u64::from), &ids);
         build_snapshot(&windows, front)
     }
 

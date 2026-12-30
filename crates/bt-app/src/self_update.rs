@@ -50,6 +50,8 @@ pub struct Tools {
     work_root: PathBuf,
     /// `curl`(자체 상한) 밖의 명령 하나가 쓸 수 있는 시간
     limit: Duration,
+    /// 끝낼 때 교체하며 돌리는 명령의 상한. 사람이 종료를 기다리므로 짧다
+    exit_limit: Duration,
 }
 
 impl Tools {
@@ -65,6 +67,7 @@ impl Tools {
             sw_vers: "/usr/bin/sw_vers".into(),
             work_root: std::env::temp_dir(),
             limit: Duration::from_secs(120),
+            exit_limit: Duration::from_secs(15),
         }
     }
 }
@@ -116,6 +119,9 @@ mod imp {
     use std::process::{Command, Output, Stdio};
     use std::sync::mpsc::Receiver;
     use std::time::Instant;
+
+    /// SIGINT를 보낸 뒤 스스로 끝나기를 기다리는 시간
+    const INT_GRACE: Duration = Duration::from_secs(3);
 
     use rustix::fs::{Access, CWD, FlockOperation, RenameFlags};
 
@@ -186,8 +192,7 @@ mod imp {
                 break status;
             }
             if start.elapsed() >= limit {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 log::warn!("업데이트: {name}이(가) {limit:?} 안에 끝나지 않아 끝냈습니다");
                 return Err(format!("{name}이(가) 시간 안에 끝나지 않았습니다"));
             }
@@ -200,6 +205,23 @@ mod imp {
             stdout: read(stdout),
             stderr: read(stderr),
         })
+    }
+
+    /// 먼저 SIGINT로 끝내 보고 안 끝나면 SIGKILL. `hdiutil attach`를 SIGKILL로 끊으면 `diskimages-helper`가
+    /// 남고, SIGINT면 스스로 거둔다(#1234)
+    fn stop(child: &mut std::process::Child) {
+        let pid = rustix::process::Pid::from_child(child);
+        if rustix::process::kill_process(pid, rustix::process::Signal::INT).is_ok() {
+            let asked = Instant::now();
+            while asked.elapsed() < INT_GRACE {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     /// 성공해야 하는 명령. 실패하면 `what`을 이유로 하고 출력은 로그에 남긴다
@@ -429,6 +451,10 @@ mod imp {
 
     /// 교체. 실패하면 전 앱이 그대로이고 이유를 다음 실행에 남긴다
     pub fn apply(tools: &Tools, prepared: Prepared, current: &str, state_dir: &Path) -> Result<(), String> {
+        let tools = &Tools {
+            limit: tools.limit.min(tools.exit_limit),
+            ..tools.clone()
+        };
         let result = swap(tools, &prepared, current);
         match &result {
             Ok(()) => log::info!("업데이트: {}을(를) 적용했습니다", prepared.version),
@@ -649,6 +675,7 @@ mod tests {
             sw_vers: bin.join("sw_vers"),
             work_root: root.join("tmp"),
             limit: Duration::from_secs(30),
+            exit_limit: Duration::from_secs(30),
         };
         let state = root.join("state");
         Fix {
@@ -947,6 +974,40 @@ mod tests {
         script(&f.tools.codesign, "exec sleep 20");
         assert!(apply(&f.tools, p, CURRENT, &f.state).unwrap_err().contains("시간 안에"));
         assert_eq!(f.installed(), CURRENT);
+    }
+
+    #[test]
+    fn 끝낼_때는_더_짧은_상한으로_끊는다() {
+        assert_eq!(Tools::system().exit_limit, Duration::from_secs(15));
+        let mut f = fix("exit-limit");
+        let p = f.prepare(&f.release()).unwrap();
+        // 새 가짜 스크립트의 첫 실행은 1초를 넘길 때가 있다
+        f.tools.exit_limit = Duration::from_secs(5);
+        script(&f.tools.codesign, "exec sleep 60");
+        let start = std::time::Instant::now();
+        assert!(apply(&f.tools, p, CURRENT, &f.state).unwrap_err().contains("시간 안에"));
+        assert!(start.elapsed() < Duration::from_secs(25), "{:?}", start.elapsed());
+        assert_eq!(f.installed(), CURRENT);
+    }
+
+    #[test]
+    fn 상한에서는_sigint를_먼저_보내고_무시하면_끊는다() {
+        let mut f = fix("sigint");
+        f.tools.limit = Duration::from_secs(8);
+        let marker = f.root.join("got-int");
+        script(
+            &f.tools.codesign,
+            &format!(
+                "trap 'echo > \'{}\'; exit 1' INT\nsleep 60 >/dev/null 2>&1 &\nwait",
+                marker.display()
+            ),
+        );
+        f.rejected(&f.release(), "시간 안에");
+        assert!(marker.exists(), "SIGINT를 받지 못했다");
+        script(&f.tools.codesign, "trap '' INT\nexec sleep 60");
+        let start = std::time::Instant::now();
+        f.rejected(&f.release(), "시간 안에");
+        assert!(start.elapsed() < Duration::from_secs(40), "{:?}", start.elapsed());
     }
 
     #[test]

@@ -55,6 +55,7 @@ use crate::tabbar;
 use crate::undo::UndoStack;
 use crate::update_ui;
 use bt_core::config::NotifyOnFinish;
+use bt_core::update::{DialogAction, FocusTrail};
 
 /// 링크 확인 막대의 글(앞말과 줄이지 않은 주소)
 fn link_confirm_message(url: &str) -> String {
@@ -575,6 +576,8 @@ enum Pending {
     /// 모든 창(`close_all_windows`, #206)
     CloseAllWindows,
     Quit,
+    /// 업데이트 준비가 끝나 저절로 끝내고 다시 연다(#1231). 하는 일은 `Quit`과 같고 Enter만 받지 않는다
+    UpdateRestart,
     /// 줄바꿈이 든 붙여넣기(#109): 이 칸에 이 글을
     Paste {
         pane: u64,
@@ -630,12 +633,22 @@ impl Pending {
         }
     }
 
-    /// 프로그램의 출력이 띄운 막대인가. 이런 막대는 Enter로 허용하지 않는다(ADR-019)
-    fn is_program_prompt(&self) -> bool {
+    /// 다시 시작 일이 띄우는 끝내기. 사람이 눌렀으면 보통 끝내기와 같다
+    fn for_relaunch(action: DialogAction) -> Self {
+        match action {
+            DialogAction::AutoRelaunch => Pending::UpdateRestart,
+            _ => Pending::Quit,
+        }
+    }
+
+    /// 치던 Enter가 답이 되면 안 되는 막대인가: 프로그램의 출력이 띄운 것(ADR-019)과, 누른 지 한참 뒤에
+    /// 저절로 뜬 업데이트의 끝내기(ADR-127). 허용은 `y`를 잠깐 뒤에만 받는다
+    fn enter_is_not_yes(&self) -> bool {
         // Dock에 놓은 파일도 다른 프로그램이 `open -a`로 띄울 수 있어(키보드를 치는 중에 막대가 뜬다) 같은 규칙을 쓴다(ADR-026)
         matches!(
             self,
-            Pending::ClipboardRead { .. }
+            Pending::UpdateRestart
+                | Pending::ClipboardRead { .. }
                 | Pending::ClipboardWrite { .. }
                 | Pending::OpenFile { .. }
                 | Pending::OpenLink { .. }
@@ -660,6 +673,7 @@ impl Pending {
             Pending::CloseWindow
             | Pending::CloseAllWindows
             | Pending::Quit
+            | Pending::UpdateRestart
             | Pending::OpenFile { .. }
             | Pending::OpenLink { .. }
             | Pending::OverwriteSession { .. }
@@ -676,15 +690,6 @@ struct Confirm {
     yes: &'static str,
     /// 막대를 띄운 때(클립보드 막대는 이로부터 잠깐 허용 키를 받지 않는다)
     shown: Instant,
-    /// 누른 지 한참 뒤에 저절로 뜬 막대(업데이트 준비가 끝남, #1231): Enter로 허용하지 않는다
-    unprompted: bool,
-}
-
-impl Confirm {
-    /// 치던 Enter가 답이 되면 안 되는 막대인가. 허용은 `y`를 잠깐 뒤에만 받는다(ADR-019)
-    fn enter_is_not_yes(&self) -> bool {
-        self.unprompted || self.pending.is_program_prompt()
-    }
 }
 
 /// btctl new의 띄우기 값(#115): 키 묶음의 새 탭처럼 설정(`base`: command·working-directory)에서 시작하고,
@@ -1351,6 +1356,14 @@ impl Win {
     }
 }
 
+/// 창 초점 사건을 적는다. 받았으면 보던 창도 바꾼다(옮겨 갔다 온 창은 업데이트가 스스로 다시 시작하지 않는다)
+fn note_focus(win: &mut Win, trail: &mut FocusTrail<WindowId>, id: WindowId, focused: bool) {
+    win.focused = focused;
+    if focused {
+        trail.focus(id);
+    }
+}
+
 pub struct App {
     config: AppConfig,
     /// `link-url-regex`를 컴파일해 둔 것(#929)
@@ -1419,7 +1432,7 @@ pub struct App {
     w: Win,
     others: Vec<Win>,
     /// 마지막으로 보던 창(창 밖에서 온 btctl 요청이 쓴다)
-    last_focused: Option<WindowId>,
+    last_focused: FocusTrail<WindowId>,
     /// 스크립트 `with configuration`(#666)이 새 칸 하나에만 덮어쓸 값. `run_script`가 칸을 만드는 호출 직전에 넣고, `handle_call`의
     /// New(프로그램·폴더)와 `spawn_pane`(환경 변수·처음 입력)이 쓰며, 호출이 끝나면 쓰였든 아니든 비운다. 설정 파일의 값은 바꾸지 않는다
     spawn_overrides: Option<crate::script_config::SpawnOverrides>,
@@ -1536,7 +1549,7 @@ impl App {
             config_args,
             w: Win::new(font_size),
             others: Vec::new(),
-            last_focused: None,
+            last_focused: FocusTrail::default(),
             spawn_overrides: None,
             hotkeys: None,
             last_beep: None,
@@ -2198,7 +2211,7 @@ impl App {
                 self.show_quick(event_loop);
             }
             if let Some(id) = self.w.id() {
-                self.last_focused = Some(id);
+                self.last_focused.focus(id);
             }
         } else if let Some(g) = &self.w.gfx {
             g.window.set_minimized(false);
@@ -2823,7 +2836,7 @@ impl App {
                 self.switch_to_pane(t);
             }
             None => {
-                if let Some(w) = self.last_focused {
+                if let Some(w) = self.last_focused.get() {
                     self.switch_to(w);
                 }
             }
@@ -3212,7 +3225,9 @@ impl App {
                 .map(|gi| self.w.tabs[gi].layout.leaves())
                 .unwrap_or_default(),
             Pending::CloseWindow => self.w.tabs.iter().flat_map(|g| g.layout.leaves()).collect(),
-            Pending::CloseAllWindows | Pending::Quit => self.panes.iter().map(|p| p.id).collect(),
+            Pending::CloseAllWindows | Pending::Quit | Pending::UpdateRestart => {
+                self.panes.iter().map(|p| p.id).collect()
+            }
             // 붙여넣기는 묻기로 정한 뒤에 ask로 온다
             Pending::Paste { .. }
             | Pending::ClipboardRead { .. }
@@ -3258,7 +3273,7 @@ impl App {
             Pending::CloseTab(_) => (format!("이 탭에서 {which} 칸이 {n}개 있습니다. 탭을 닫을까요?"), "닫기"),
             Pending::CloseWindow => (format!("이 창에서 {which} 칸이 {n}개 있습니다. 창을 닫을까요?"), "닫기"),
             Pending::CloseAllWindows => (format!("{which} 칸이 {n}개 있습니다. 모든 창을 닫을까요?"), "닫기"),
-            Pending::Quit => (format!("{which} 칸이 {n}개 있습니다. 끝낼까요?"), "끝내기"),
+            Pending::Quit | Pending::UpdateRestart => (format!("{which} 칸이 {n}개 있습니다. 끝낼까요?"), "끝내기"),
             Pending::Paste { .. }
             | Pending::ClipboardRead { .. }
             | Pending::ClipboardWrite { .. }
@@ -3282,7 +3297,6 @@ impl App {
             message,
             yes,
             shown: Instant::now(),
-            unprompted: false,
         });
         self.sync_confirm_ime();
         self.request_redraw();
@@ -3899,7 +3913,7 @@ impl App {
                 }
             }
             // 끌 때 창 상태는 exiting에서 적는다
-            Pending::Quit => {
+            Pending::Quit | Pending::UpdateRestart => {
                 // "설치하고 다시 시작"으로 끝내는 거면 이 프로세스가 끝난 뒤 새 앱을 여는 도우미를 먼저 띄운다(#1082)
                 self.spawn_pending_relaunch();
                 event_loop.exit()
@@ -3933,7 +3947,7 @@ impl App {
             }
             Pending::AutoUpdateAsk => self.answer_auto_update(false),
             // 끝내기를 거절하면 "다시 시작" 표시도 지운다(나중에 다른 길로 끝낼 때 새 앱이 열리지 않게)
-            Pending::Quit => self.relaunch_app = None,
+            Pending::Quit | Pending::UpdateRestart => self.relaunch_app = None,
             _ => {}
         }
     }
@@ -3966,7 +3980,7 @@ impl App {
             log::warn!("Finder 서비스가 넘긴 경로 중 열 폴더가 없습니다");
             return;
         }
-        if let Some(w) = self.last_focused {
+        if let Some(w) = self.last_focused.get() {
             self.switch_to(w);
         }
         for cwd in dirs {
@@ -3982,7 +3996,7 @@ impl App {
     /// Dock·Finder가 열라고 한 경로(#279). 폴더는 바로 열고, 파일은 확인 막대를 거친다
     fn on_open_file(&mut self, event_loop: &ActiveEventLoop, path: std::path::PathBuf) {
         use crate::dock_open::{Plan, Refusal, kind_of, plan};
-        if let Some(w) = self.last_focused {
+        if let Some(w) = self.last_focused.get() {
             self.switch_to(w);
         }
         match plan(&path, kind_of(&path)) {
@@ -4178,7 +4192,7 @@ impl App {
             return false;
         }
         let plain = !(self.mods.super_key() || self.mods.control_key() || self.mods.alt_key());
-        let yes = if self.w.confirm.as_ref().is_some_and(Confirm::enter_is_not_yes) {
+        let yes = if self.w.confirm.as_ref().is_some_and(|c| c.pending.enter_is_not_yes()) {
             // 프로그램의 출력이 띄운 막대: Enter는 허용이 아니다. y는 막대가 뜬 지 잠깐 뒤에만(ADR-019)
             let shown_for = self.w.confirm.as_ref().map_or(Duration::ZERO, |c| c.shown.elapsed());
             let key = match &event.logical_key {
@@ -4678,7 +4692,7 @@ impl App {
         } else if self.w.gfx.is_some() {
             Some(size_of(&self.w))
         } else {
-            let last = self.last_focused;
+            let last = self.last_focused.get();
             std::iter::once(&self.w)
                 .chain(&self.others)
                 .find(|w| last.is_some() && w.id() == last)
@@ -6943,7 +6957,7 @@ impl App {
         }
         self.others.push(old);
         self.quit_deadline = None;
-        self.last_focused = Some(id);
+        self.last_focused.focus(id);
         self.apply_initial_size();
         // 남은 창은 탭이 줄어(탭 줄이 사라질 수 있다) 격자를 다시 맞춘다
         self.for_each_window(|app| app.resize_all());
@@ -7085,7 +7099,7 @@ impl App {
             self.hide_quick();
         } else {
             self.show_quick(event_loop);
-            self.last_focused = Some(id);
+            self.last_focused.focus(id);
         }
     }
 
@@ -7406,7 +7420,7 @@ impl App {
             self.restore_bundles(&sw.bundles);
             self.w.active = sw.active.min(self.w.tabs.len() - 1);
             self.w.window_title = sw.title.as_deref().and_then(clean_user_title);
-            self.last_focused = self.w.id();
+            self.last_focused.set(self.w.id());
             self.resize_all();
         }
         // 읽은 지난 화면 파일은 지운다(디스크에 오래 남기지 않는다). 끈 설정으로 남은 것도 함께 지운다
@@ -7444,7 +7458,7 @@ impl App {
         }
         self.load_fonts();
         self.quit_deadline = None;
-        self.last_focused = Some(id);
+        self.last_focused.focus(id);
         if !quick {
             self.apply_initial_size();
             self.apply_start_window(event_loop, false);
@@ -7484,7 +7498,7 @@ impl App {
             // 마지막 창: 앱을 끝낼지는 quit-after-last-window-closed가 정한다(#178)
             None => {
                 self.w = Win::new(self.config.font_size);
-                self.last_focused = None;
+                self.last_focused.set(None);
                 self.on_last_window_closed(event_loop, false);
             }
         }
@@ -7978,7 +7992,7 @@ impl App {
         };
         // 확인 막대의 글과 키 안내 줄
         let confirm = self.w.confirm.as_ref().map(|c| {
-            let hint = if c.enter_is_not_yes() {
+            let hint = if c.pending.enter_is_not_yes() {
                 format!("y {}    n·esc 거절", c.yes)
             } else {
                 format!("↩ {}    esc {}", c.yes, c.pending.no_label())
@@ -9320,7 +9334,7 @@ impl ApplicationHandler<UserEvent> for App {
             event_loop.exit();
             return;
         };
-        self.last_focused = Some(gfx.window.id());
+        self.last_focused.focus(gfx.window.id());
         self.w.focused = gfx.window.has_focus();
         self.w.occluded = window_occluded(&gfx.window);
         self.w.gfx = Some(gfx);
@@ -9367,7 +9381,7 @@ impl ApplicationHandler<UserEvent> for App {
             // initial-window = false: 창 없이 띄운다(#178). 글꼴 크기를 알려고 만든 창은 닫고, 새 창은 Dock·메뉴·btctl·전역 단축키로 연다
             if crate::lifecycle::start_without_window(self.config.initial_window, first.program.is_some()) {
                 self.w.gfx = None;
-                self.last_focused = None;
+                self.last_focused.set(None);
                 self.on_last_window_closed(event_loop, true);
                 return;
             }
@@ -9464,7 +9478,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Menu(id) => match crate::menu::action_for(&id) {
                 // 메뉴는 보고 있는 창에 대한 것
-                _ if self.last_focused.is_some_and(|w| !self.switch_to(w)) => {}
+                _ if self.last_focused.get().is_some_and(|w| !self.switch_to(w)) => {}
                 // 새 판 알림 창이 떠 있는 동안은 끝내기 말고는 아무 동작도 하지 않는다(붙여넣기 같은 것이 PTY로 가지 않게, #1082)
                 Some(crate::menu::MenuCommand::Action(a))
                     if self.update_dialog_open() && !matches!(a, Action::Quit) => {}
@@ -9483,7 +9497,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::UpdateVerifying { version } => self.on_update_verifying(version),
             UserEvent::UpdatePrepared { version, result } => {
                 // 보고 있는 창을 지금 창으로(스스로 다시 시작할지는 그 창이 누른 창인지로 가른다)
-                if let Some(w) = self.last_focused {
+                if let Some(w) = self.last_focused.get() {
                     self.switch_to(w);
                 }
                 if let Some(result) = result.take() {
@@ -9680,9 +9694,8 @@ impl ApplicationHandler<UserEvent> for App {
                     self.settle_preedit();
                 }
                 let was_focused = self.w.focused;
-                self.w.focused = focused;
+                note_focus(&mut self.w, &mut self.last_focused, id, focused);
                 if focused {
-                    self.update_on_window_focus();
                     self.sync_float_menu();
                 }
                 if !focused {
@@ -9729,9 +9742,6 @@ impl ApplicationHandler<UserEvent> for App {
                             self.quick_reshow = self.w.gfx.as_ref().map(|g| g.window.clone());
                         }
                     }
-                }
-                if focused {
-                    self.last_focused = Some(id);
                 }
                 // 퀵 터미널이 키 창이 되면 Space 동작을 정한다(quick-terminal-space-behavior, #196)
                 if focused
@@ -10934,23 +10944,39 @@ mod tests {
             cwd: "/tmp".into(),
             input: "'/tmp/a.sh'; exit\n".into(),
         };
-        assert!(p.is_program_prompt());
+        assert!(p.enter_is_not_yes());
         assert!(!p.binds_to(&[1, 2, 3]));
-        assert!(!Pending::Quit.is_program_prompt());
+        assert!(!Pending::Quit.enter_is_not_yes());
     }
 
     /// kitty 클립보드 확인(#325)도 프로그램의 출력이 띄운 막대라 Enter로 허용하지 않고, 그 칸에 매인다
     #[test]
+    fn 창_초점_사건은_초점과_옮겨_간_것을_함께_적는다() {
+        let (a, b) = (WindowId::from(1), WindowId::from(2));
+        let (mut win, mut trail) = (Win::new(12.0), FocusTrail::default());
+        note_focus(&mut win, &mut trail, a, true);
+        let mark = trail.mark();
+        note_focus(&mut win, &mut trail, a, false);
+        assert!(
+            !win.focused && trail.stayed(a, mark),
+            "다른 앱에 간 것은 창을 옮긴 것이 아니다"
+        );
+        note_focus(&mut win, &mut trail, b, true);
+        note_focus(&mut win, &mut trail, a, true);
+        assert!(win.focused && !trail.stayed(a, mark));
+    }
+
+    #[test]
     fn 저절로_뜬_끝내기_막대는_enter로_허용하지_않는다() {
-        let bar = |unprompted| Confirm {
-            pending: Pending::Quit,
-            message: String::new(),
-            yes: "끝내기",
-            shown: Instant::now(),
-            unprompted,
-        };
-        assert!(bar(true).enter_is_not_yes());
-        assert!(!bar(false).enter_is_not_yes(), "사람이 끝내기를 누른 막대는 전과 같다");
+        // 준비가 끝남 → 하는 일 → 막대의 종류까지 이어서 본다
+        let auto = bt_core::update::ready_action(true, true, true, false).unwrap();
+        assert!(Pending::for_relaunch(auto).enter_is_not_yes());
+        let pressed = Pending::for_relaunch(DialogAction::Relaunch);
+        assert_eq!(pressed, Pending::Quit);
+        assert!(
+            !pressed.enter_is_not_yes(),
+            "사람이 다시 시작을 누른 막대는 끝내기와 같다"
+        );
     }
 
     #[test]
@@ -10983,7 +11009,7 @@ mod tests {
             text: "x".into(),
         };
         for p in [read, write] {
-            assert!(p.is_program_prompt());
+            assert!(p.enter_is_not_yes());
             assert!(p.binds_to(&[7]) && !p.binds_to(&[1, 2]));
         }
     }

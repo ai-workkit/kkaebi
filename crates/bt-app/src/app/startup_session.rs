@@ -89,7 +89,7 @@ impl App {
             if let Some(t) = win.title.as_deref().and_then(clean_user_title) {
                 self.w.window_title = Some(t);
             }
-            self.last_focused = self.w.id();
+            self.last_focused.set(self.w.id());
             self.resize_all();
         }
         // 화면 가장자리 패널(`launch --type=os-panel`, #970). 창을 하나라도 열었을 때만 연다(창이 없는 채 패널만 남지 않게)

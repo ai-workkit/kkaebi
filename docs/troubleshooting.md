@@ -2532,3 +2532,11 @@
 - 고침: 누른 창을 그대로 보고 있을 때만 스스로 다시 시작하고, 그 길의 막대는 Enter를 받지 않습니다(ADR-127 결정 6)
 - 배운 것: 사람이 누른 때와 일이 일어나는 때가 떨어지면, 그 사이의 키 입력은 그 일에 대한 답이 아닙니다
 
+
+## 188. `hdiutil attach`를 SIGKILL로 끊으면 `diskimages-helper`가 남는다
+
+- 언제: #1232 검토 중(릴리스 전), #1234
+- 증상: 붙이기가 시간 상한을 넘겨 끊으면 `diskimages-helper` 프로세스가 남았습니다
+- 잰 것(macOS 26.3.1, 1.5GB UDZO, 검사 도중, `diskimages-helper` 수): SIGKILL은 0.1·0.5·1.0·2.0·3.0초 시점에서 모두 1개가 남음(6/6), SIGTERM은 1.0초 시점에서 남지 않음(2/2), SIGINT는 같은 다섯 시점에서 남지 않음(10/10). helper를 SIGSTOP으로 멈춘 경우에는 SIGINT로 `hdiutil`이 끝나지 않고, SIGKILL 뒤에 helper가 남음(2/2)
+- 고침: 상한에서 SIGINT를 보내고 3초 뒤에도 안 끝나면 SIGKILL
+- 배운 것: 뒤에 다른 프로세스를 두는 명령은 SIGKILL 전에 정리할 기회를 줍니다. helper 자체가 멈춘 경우는 이 방법으로 못 치웁니다

@@ -16,7 +16,9 @@ const CURRENT: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Asked {
     window: WindowId,
-    /// 준비되면 스스로 다시 시작한다. 누른 창을 벗어나거나 "나중에"를 누르면 꺼진다
+    /// 누른 때까지 창을 옮겨 간 횟수
+    mark: u64,
+    /// 준비되면 스스로 다시 시작한다. "나중에"를 누르면 꺼진다
     restart: bool,
 }
 /// 업데이트 상태 파일들이 있는 폴더
@@ -298,11 +300,11 @@ impl App {
         let Some(offer) = self.update_offer.clone() else { return };
         match action {
             DialogAction::Install => self.update_install(true),
-            DialogAction::Relaunch => {
+            DialogAction::Relaunch | DialogAction::AutoRelaunch => {
                 self.w.update_dialog = false;
                 self.relaunch_app = self.update_prepared.as_ref().map(|p| p.target.clone());
                 // 돌고 있는 프로그램이 있으면 끝내기 확인을 지난다. 거절하면 `denied`가 표시를 지운다
-                self.request(Pending::Quit, event_loop);
+                self.request(Pending::for_relaunch(action), event_loop);
             }
             DialogAction::OpenPage => {
                 upd::open_url(&core_upd::notes_url(&offer.release));
@@ -358,11 +360,11 @@ impl App {
                     return;
                 };
                 o.phase = Phase::Installing;
-                self.update_asked = self
-                    .w
-                    .id()
-                    .filter(|_| restart)
-                    .map(|window| Asked { window, restart: true });
+                self.update_asked = self.w.id().filter(|_| restart).map(|window| Asked {
+                    window,
+                    mark: self.last_focused.mark(),
+                    restart: true,
+                });
                 let release = o.release.clone();
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
@@ -406,20 +408,6 @@ impl App {
         }
     }
 
-    /// 창이 초점을 받았다. 받는 중에 누른 창이 아닌 창으로 갔으면 스스로 다시 시작하지 않고 알림 창도 닫는다
-    /// (돌아와서 치는 Enter가 "다시 시작"이 되지 않게). 다른 창에 쓰던 명령 줄을 지키려는 것이다
-    pub(super) fn update_on_window_focus(&mut self) {
-        let Some(asked) = self.update_asked.as_mut() else {
-            return;
-        };
-        if !asked.restart || self.w.id() == Some(asked.window) {
-            return;
-        }
-        asked.restart = false;
-        let window = asked.window;
-        self.update_close_dialog_in(window);
-    }
-
     fn update_close_dialog_in(&mut self, window: WindowId) {
         if let Some(w) = std::iter::once(&mut self.w)
             .chain(self.others.iter_mut())
@@ -453,22 +441,14 @@ impl App {
                     self.request_redraw_all();
                     return;
                 };
-                let now = asked.restart
-                    && core_upd::may_auto_restart(
-                        &asked.window,
-                        self.w.id().as_ref(),
-                        self.w.focused,
-                        self.w.update_dialog,
-                        self.w.confirm.is_some(),
-                    );
-                if !now {
-                    self.update_close_dialog_in(asked.window);
-                    return;
-                }
-                self.update_action(DialogAction::Relaunch, event_loop);
-                // 받는 동안 시간이 흘렀다: 이때 치던 Enter가 "끝내기"가 되지 않게
-                if let Some(c) = self.w.confirm.as_mut().filter(|c| matches!(c.pending, Pending::Quit)) {
-                    c.unprompted = true;
+                let stayed = self.w.id() == Some(asked.window) && self.last_focused.stayed(asked.window, asked.mark);
+                let action =
+                    core_upd::ready_action(stayed, self.w.focused, self.w.update_dialog, self.w.confirm.is_some())
+                        .filter(|_| asked.restart);
+                match action {
+                    Some(action) => self.update_action(action, event_loop),
+                    // 돌아와 치는 Enter가 "다시 시작"이 되지 않게 알림 창을 닫고 알약으로 둔다
+                    None => self.update_close_dialog_in(asked.window),
                 }
             }
             // 눌러서 시작한 것이 아니면 다른 깨비가 하는 동안은 조용히 알림으로 둔다
