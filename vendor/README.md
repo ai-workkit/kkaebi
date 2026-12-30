@@ -6,7 +6,7 @@
 
 - 원본: crates.io `winit 0.30.13`(Apache-2.0, `vendor/winit/LICENSE`). 예제·문서·테스트는 뺐습니다.
 - 연결: 루트 `Cargo.toml`의 `[patch.crates-io]`.
-- 고친 곳: `src/platform_impl/macos/view.rs`의 `insert_text`와 `do_command_by_selector` 두 군데. `b-terminal 패치`로 찾을 수 있습니다.
+- 고친 곳: `src/platform_impl/macos/view.rs`의 `insert_text`와 `do_command_by_selector` 두 군데. `b-terminal 패치`로 찾을 수 있습니다. 확정 판단은 #1225부터 `ime_state.rs`에 있습니다(아래 "winit: 조합 확정 뒤의 insertText").
 - 고친 곳(#110): `src/platform_impl/macos/window.rs`의 `WinitWindow`에 `constrainFrameRect:toScreen:`를 더했습니다. 테두리 없는 창(퀵 터미널)은 macOS가 메뉴 막대 아래로 밀어 넣지 않고 준 자리 그대로 둡니다. 제목 막대가 있는 창은 원래대로(부모 클래스의 것)입니다. 이것이 없으면 위쪽 퀵 터미널이 화면 위쪽 바깥에서 시작하지 못해 미끄러지는 움직임이 보이지 않습니다(실제로 `y=39`에 붙박였음).
 - 고친 곳(#238): `src/platform/macos.rs`의 `WindowExtMacOS::set_blur_radius(i64)`와 `src/platform_impl/macos/window_delegate.rs`의 `WindowExtMacOS` 구현 안의 같은 이름 함수. 기존 `Window::set_blur(bool)`은 반지름을 80으로 고정해 그대로 두고, 반지름을 받는 것을 더했습니다(`CGSSetWindowBackgroundBlurRadius`에 그대로 넘김). `b-terminal(#238)`로 찾을 수 있습니다. 이유: Ghostty `background-blur`는 0 이상 정수(세기)를 그대로 반지름으로 씁니다. 되돌릴 조건: winit이 반지름을 받는 공개 함수를 내면 지우고 그것을 씁니다.
 
@@ -250,3 +250,10 @@ alacritty_terminal이 글자 묶음 폭(mode 2027)을 지원하는 판을 내면
 
 - 고친 곳: macOS 앱 대리자의 `applicationShouldHandleReopen:hasVisibleWindows:`와 `platform::macos::set_reopen_handler`. AppKit에 보이는 창이나 최소화된 창이 없을 때만 요청을 넘긴다. 깨비는 창이 하나도 없는 상태에서 기존 새 창 동작을 부른다.
 - 되돌릴 조건: winit이 macOS 앱의 재열기 이벤트를 제공하면 그 이벤트를 쓴다.
+
+## winit: 조합 확정 뒤의 insertText(#1225)
+
+- 고친 곳: `src/platform_impl/macos/ime_state.rs`(새 파일, IME 상태 기계), `src/platform_impl/macos/view.rs`의 `insert_text`·`set_marked_text`·`unmark_text`·`do_command_by_selector`·`key_down`·`key_up`·`discard_marked_text`·`set_ime_allowed`(상태를 직접 바꾸던 것을 상태 기계에 맡김), `src/platform_impl/macos/mod.rs`의 `mod ime_state` 한 줄.
+- 바뀐 동작은 하나입니다: 조합 중에 시작한 `keyDown:`이나 그 안에서 이미 확정이 있었던 `keyDown:`의 `insertText`(빈 글·제어 문자 제외)는 `Ime::Commit`으로 넘깁니다. 확정과 다음 글자 사이에 `setMarkedText("")`·`unmarkText`가 오면 상태가 Ground로 돌아가, 다음 글자가 Commit에도 KeyboardInput에도 실리지 않았습니다.
+- 시험: `crates/bt-app/tests/winit_ime.rs`가 `ime_state.rs`를 `#[path]`로 끌어와 `cargo test --workspace`에서 돕니다(`vendor/`는 작업 공간 밖). winit을 올릴 때 이 파일을 옮기거나 지우면 시험도 함께 고칩니다.
+- 되돌릴 조건: winit이 같은 문제를 고친 판을 내면 지웁니다. 그 전에 한글 2벌식으로 "김"을 조합한 채 `?`를 눌러 두 글자가 한 번에 들어가는지 확인합니다.
