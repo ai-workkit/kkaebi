@@ -49,7 +49,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: sw_vers; /bin/bash --version | head -1; zsh --version
+      # #1226: 이 러너에는 Metal 어댑터가 있다. 레이어 색 공간 시험(layer_color)이 GPU surface를 못 열고 건너뛰면 실패로 본다
       - run: cargo test --workspace --locked
+        env:
+          BT_REQUIRE_GPU: "1"
       - name: kkaebi-setup 시험
         run: sh scripts/test-kkaebi-setup.sh
 

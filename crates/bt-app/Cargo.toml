@@ -34,6 +34,11 @@ winit = "0.30"
 # 만든 트리를 화면 읽기 프로그램 쪽(어댑터가 쓰는 소비자)이 그대로 받아 글·선택을 읽는지 시험한다(#560)
 accesskit_consumer = "0.39"
 
+# AppKit 객체를 만드는 시험은 주 스레드에서 돌아야 해 libtest 하네스를 쓰지 않는다(#1226)
+[[test]]
+name = "layer_color"
+harness = false
+
 [lints]
 workspace = true
 

@@ -2502,5 +2502,15 @@
   - [alacritty #6942](https://github.com/alacritty/alacritty/issues/6942): 한글 조합 뒤에 친 `.`·`,`·`;`·`?`·`!`가 사라져 한 번 더 눌러야 했다는 보고. 댓글의 winit 이벤트 로그에 `Commit("강")` 뒤 빈 `Preedit`이 한 번 더 있고 `.`은 뗌 이벤트만 있다. 뒤의 빈 `Preedit`이 `setMarkedText("")`나 `unmarkText`에서 왔다는 것은 winit 코드를 읽은 추론이다(AppKit 호출 로그는 아니다)
   - [winit PR #4478](https://github.com/rust-windowing/winit/pull/4478)(확인한 때 병합 전): 조합 확정 뒤 ASCII 글자가 사라지는 것과, 조합 없이 스페이스를 치면 `setMarkedText(" ")` 뒤에 `insertText`가 두 번 와 두 칸이 들어가는 것을 적었다
 - 고침: 조합 중에 시작한 키나 이미 확정이 있었던 키의 `insertText`는 사이에 무엇이 왔든 확정으로 넘긴다(ADR-125, `vendor/winit`의 `ime_state.rs`)
-- 확인하지 않은 것: 실제 키보드로는 확인하지 않았다. 가설과 다른 순서(예: 확정 뒤 `insertText`가 아예 오지 않음)라면 이 고침으로 낫지 않는다
+- 확인: 제보자가 시험 앱에서 써 보고 고쳐진 것으로 보인다고 알려 주었다(2026-12-30). 가설과 다른 순서(예: 확정 뒤 `insertText`가 아예 오지 않음)라면 이 고침으로 낫지 않는다
 - 배운 것: 입력기의 호출 사이 상태 하나에 기대면 호출이 하나 끼었을 때 글자가 조용히 사라진다
+
+## 185. 투명 창에서 출력이 바뀌는 동안 바탕색이 두 값 사이를 오간다
+
+- 언제: #1226
+- 증상: 투명 창(`background-opacity = 0.9`, 흐림)에서 출력이 바뀌는 동안 창 전체 바탕이 오갑니다. 화면 녹화에서 빈 바탕이 (33,38,45)↔(38,42,49), 불투명 파란 칸이 (119,172,245)↔(138,178,243)였습니다
+- 확인한 것: 기본 설정(`window-colorspace = display-p3`)의 GPU 길에서 `CAMetalLayer`의 `colorspace`가 nil이었고, 그림판에 색 공간 태그가 없었습니다. wgpu-hal 30의 metal `configure`는 `SurfaceColorSpace::Srgb`면 `setColorspace(nil)`을 부릅니다. CPU 길은 화면의 색 공간을 IOSurface에 붙입니다(ADR-009·034)
+- 까닭(추정, 관측하지 못함): 태그 없는 내용을 macOS 합성기가 프레임에 따라 다르게 해석합니다
+- 고침: GPU 길에서도 창이 있는 화면의 색 공간을 레이어에 답니다. `configure`가 지우므로 설정할 때마다 다시 달고, 창이 옮겨졌다는 알림(`Moved`)에서 지금 화면의 것으로 바꿉니다(ADR-126)
+- 확인: 제보자가 시험 앱에서 눈으로 보고 고쳐진 것으로 보인다고 알려 주었습니다(2026-12-30). 화면 녹화로 재지 않았고, 외부 화면으로 옮겨 보지도 못했습니다
+- 배운 것: 그리기 길을 새로 만들면 앞 길이 정한 화면 쪽 속성(색 공간, 알파)이 새 길에도 있는지 값을 읽어 확인합니다. 창에 붙지 않은 `NSView`에 surface를 설정하면 창 없이 읽을 수 있습니다(`crates/bt-app/tests/layer_color.rs`)
