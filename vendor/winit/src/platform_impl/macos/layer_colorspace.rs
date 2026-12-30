@@ -6,6 +6,7 @@
 //! wgpu rewrites the layer's color space on every `Surface::configure`, so the caller applies this after each configure.
 
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
@@ -124,7 +125,8 @@ fn root_layer(view: &NSView) -> Option<Retained<AnyObject>> {
 }
 
 /// The display of the screen the view's window is on, or the main display (no window yet, or off every screen).
-/// The CPU path (softbuffer) picks the same way.
+/// The CPU path (softbuffer) does the same when it creates its surface; later, when it finds no screen, it keeps the
+/// previous color space, while this falls back to the main display.
 fn display_of(view: &NSView) -> u32 {
     let screen: Option<Retained<NSScreen>> = view.window().and_then(|window| window.screen());
     // SAFETY: no preconditions.
@@ -159,26 +161,34 @@ pub fn set_metal_layer_screen_color_space(ns_view: *mut c_void) -> bool {
     })
 }
 
-/// What the color space of a `CAMetalLayer` is, as seen by the tests.
+/// What the color space of a `CAMetalLayer` is, as seen by the tests. The two flags are independent: on a machine
+/// whose main display is sRGB, a tag can be both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerColorSpace {
     /// nil: not tagged.
     Untagged,
-    /// Equal to the color space of the main display.
-    MainDisplay,
-    /// Equal to sRGB (and not to the main display's).
-    Srgb,
-    Other,
+    /// Tagged. `main_display`: equal to the color space of the main display. `srgb`: equal to sRGB.
+    Tagged { main_display: bool, srgb: bool },
 }
 
 /// An `NSView` with a layer that is in no window, so tests can configure a real GPU surface on it without showing
-/// anything. It must be created, used and dropped on the main thread.
+/// anything. `new` and every method that messages the view or its layers do nothing off the main thread, and a value
+/// dropped off the main thread leaks its view.
 pub struct DetachedMetalView {
-    view: Retained<NSView>,
+    view: ManuallyDrop<Retained<NSView>>,
 }
 
-// SAFETY: `new` only succeeds on the main thread and the methods check or are used there; `Send`/`Sync` are needed
-// because a surface target must have them. This type is for single-threaded tests only.
+impl Drop for DetachedMetalView {
+    fn drop(&mut self) {
+        if MainThreadMarker::new().is_some() {
+            // SAFETY: dropped once, here; `view` is not used afterwards.
+            unsafe { ManuallyDrop::drop(&mut self.view) };
+        }
+    }
+}
+
+// SAFETY: a surface target must be `Send` and `Sync`. Off the main thread this type only reads the view's address:
+// `new` fails there, the methods that message the view or its layers return early, and `drop` does not release it.
 unsafe impl Send for DetachedMetalView {}
 // SAFETY: see above.
 unsafe impl Sync for DetachedMetalView {}
@@ -196,7 +206,9 @@ impl DetachedMetalView {
         // SAFETY: plain designated initializer on the main thread.
         let view = unsafe { NSView::initWithFrame(mtm.alloc::<NSView>(), frame) };
         view.setWantsLayer(true);
-        Some(Self { view })
+        Some(Self {
+            view: ManuallyDrop::new(view),
+        })
     }
 
     fn ptr(&self) -> *mut c_void {
@@ -205,6 +217,9 @@ impl DetachedMetalView {
 
     /// Adds a bare `CAMetalLayer` under the view's layer (what wgpu does when it creates a surface).
     pub fn add_metal_layer(&self) -> bool {
+        if MainThreadMarker::new().is_none() {
+            return false;
+        }
         let (Some(metal), Some(root)) = (AnyClass::get("CAMetalLayer"), root_layer(&self.view)) else {
             return false;
         };
@@ -226,6 +241,9 @@ impl DetachedMetalView {
 
     /// Removes the tag from every metal layer.
     pub fn clear_color_space(&self) {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
         if let (Some(metal), Some(root)) = (AnyClass::get("CAMetalLayer"), root_layer(&self.view)) {
             for_each_metal_layer(&root, metal, 0, &mut |layer| {
                 // SAFETY: `setColorspace:` accepts null.
@@ -237,6 +255,9 @@ impl DetachedMetalView {
     /// One entry per metal layer under the view.
     pub fn layer_color_spaces(&self) -> Vec<LayerColorSpace> {
         let mut out = Vec::new();
+        if MainThreadMarker::new().is_none() {
+            return out;
+        }
         // SAFETY: no preconditions.
         let main = OwnedColorSpace::of_display(unsafe { CGMainDisplayID() });
         let srgb = OwnedColorSpace::srgb();
@@ -245,12 +266,11 @@ impl DetachedMetalView {
                 let space = layer_color_space(layer);
                 out.push(if space.0.is_null() {
                     LayerColorSpace::Untagged
-                } else if main.as_ref().is_some_and(|m| m.equals(space)) {
-                    LayerColorSpace::MainDisplay
-                } else if srgb.as_ref().is_some_and(|s| s.equals(space)) {
-                    LayerColorSpace::Srgb
                 } else {
-                    LayerColorSpace::Other
+                    LayerColorSpace::Tagged {
+                        main_display: main.as_ref().is_some_and(|m| m.equals(space)),
+                        srgb: srgb.as_ref().is_some_and(|s| s.equals(space)),
+                    }
                 });
             });
         }
