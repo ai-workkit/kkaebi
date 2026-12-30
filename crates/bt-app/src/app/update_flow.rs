@@ -12,6 +12,13 @@ use bt_core::update::{self as core_upd, DialogAction, DialogKey, InstallMethod, 
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(10);
 /// 바꿔 넣을 새 앱의 지금 판
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// 눌러서 시작한 설치
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Asked {
+    window: WindowId,
+    /// 준비되면 스스로 다시 시작한다. 누른 창을 벗어나거나 "나중에"를 누르면 꺼진다
+    restart: bool,
+}
 /// 업데이트 상태 파일들이 있는 폴더
 fn update_dir() -> Option<std::path::PathBuf> {
     upd::state_file().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
@@ -284,7 +291,9 @@ impl App {
     fn update_action(&mut self, action: DialogAction, event_loop: &ActiveEventLoop) {
         // 받는 중에 "나중에"를 누르면 준비가 끝나도 스스로 다시 시작하지 않는다
         if action == DialogAction::Later {
-            self.update_restart_when_ready = false;
+            if let Some(a) = self.update_asked.as_mut() {
+                a.restart = false;
+            }
         }
         let Some(offer) = self.update_offer.clone() else { return };
         match action {
@@ -349,7 +358,11 @@ impl App {
                     return;
                 };
                 o.phase = Phase::Installing;
-                self.update_restart_when_ready = restart;
+                self.update_asked = self
+                    .w
+                    .id()
+                    .filter(|_| restart)
+                    .map(|window| Asked { window, restart: true });
                 let release = o.release.clone();
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
@@ -393,14 +406,39 @@ impl App {
         }
     }
 
-    /// 받아 확인하기가 끝났다. 눌러서 시작한 것이면 끝내기 확인(돌고 있는 프로그램)을 지나 바로 다시 시작한다
+    /// 창이 초점을 받았다. 받는 중에 누른 창이 아닌 창으로 갔으면 스스로 다시 시작하지 않고 알림 창도 닫는다
+    /// (돌아와서 치는 Enter가 "다시 시작"이 되지 않게). 다른 창에 쓰던 명령 줄을 지키려는 것이다
+    pub(super) fn update_on_window_focus(&mut self) {
+        let Some(asked) = self.update_asked.as_mut() else {
+            return;
+        };
+        if !asked.restart || self.w.id() == Some(asked.window) {
+            return;
+        }
+        asked.restart = false;
+        let window = asked.window;
+        self.update_close_dialog_in(window);
+    }
+
+    fn update_close_dialog_in(&mut self, window: WindowId) {
+        if let Some(w) = std::iter::once(&mut self.w)
+            .chain(self.others.iter_mut())
+            .find(|w| w.id() == Some(window))
+        {
+            w.update_dialog = false;
+        }
+        self.request_redraw_all();
+    }
+
+    /// 받아 확인하기가 끝났다. 누른 창을 그대로 보고 있으면 끝내기 확인(돌고 있는 프로그램)을 지나 다시 시작하고,
+    /// 아니면 알약으로 둔다
     pub(super) fn on_update_prepared(
         &mut self,
         version: String,
         result: Result<self_update::Prepared, self_update::Error>,
         event_loop: &ActiveEventLoop,
     ) {
-        let restart = std::mem::take(&mut self.update_restart_when_ready);
+        let asked = self.update_asked.take();
         let Some(o) = self.update_offer.as_mut().filter(|o| o.release.version == version) else {
             if let Ok(p) = result {
                 self_update::discard(&self_update::Tools::system(), p);
@@ -411,13 +449,30 @@ impl App {
             Ok(prepared) => {
                 o.phase = Phase::Ready;
                 self.update_prepared = Some(prepared);
-                // 다른 확인 막대가 떠 있으면 덮지 않는다(알약이 "다시 시작해 적용"으로 남는다)
-                if restart && self.w.confirm.is_none() {
-                    self.update_action(DialogAction::Relaunch, event_loop);
+                let Some(asked) = asked else {
+                    self.request_redraw_all();
+                    return;
+                };
+                let now = asked.restart
+                    && core_upd::may_auto_restart(
+                        &asked.window,
+                        self.w.id().as_ref(),
+                        self.w.focused,
+                        self.w.update_dialog,
+                        self.w.confirm.is_some(),
+                    );
+                if !now {
+                    self.update_close_dialog_in(asked.window);
+                    return;
+                }
+                self.update_action(DialogAction::Relaunch, event_loop);
+                // 받는 동안 시간이 흘렀다: 이때 치던 Enter가 "끝내기"가 되지 않게
+                if let Some(c) = self.w.confirm.as_mut().filter(|c| matches!(c.pending, Pending::Quit)) {
+                    c.unprompted = true;
                 }
             }
             // 눌러서 시작한 것이 아니면 다른 깨비가 하는 동안은 조용히 알림으로 둔다
-            Err(self_update::Error::Busy) if !restart => o.phase = Phase::Offer,
+            Err(self_update::Error::Busy) if asked.is_none() => o.phase = Phase::Offer,
             Err(e) => {
                 log::warn!("업데이트 준비 실패: {}", e.message());
                 o.phase = Phase::Failed(e.message());

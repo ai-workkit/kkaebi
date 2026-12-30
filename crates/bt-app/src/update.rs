@@ -144,9 +144,13 @@ pub fn check(
     let (method, why) = match (forced, brew) {
         (Some(InstallMethod::Formula), Some(_)) => (InstallMethod::Formula, None),
         (Some(_), _) => (InstallMethod::Manual, None),
-        (None, brew) => {
-            bt_core::update::install_method(exe, brew, cfg!(target_os = "macos"), crate::self_update::writable)
-        }
+        (None, brew) => bt_core::update::install_method(
+            exe,
+            brew,
+            cfg!(target_os = "macos"),
+            crate::self_update::writable,
+            crate::self_update::swappable,
+        ),
     };
     Ok(Some(Found { release, method, why }))
 }

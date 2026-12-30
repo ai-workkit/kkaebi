@@ -676,6 +676,15 @@ struct Confirm {
     yes: &'static str,
     /// 막대를 띄운 때(클립보드 막대는 이로부터 잠깐 허용 키를 받지 않는다)
     shown: Instant,
+    /// 누른 지 한참 뒤에 저절로 뜬 막대(업데이트 준비가 끝남, #1231): Enter로 허용하지 않는다
+    unprompted: bool,
+}
+
+impl Confirm {
+    /// 치던 Enter가 답이 되면 안 되는 막대인가. 허용은 `y`를 잠깐 뒤에만 받는다(ADR-019)
+    fn enter_is_not_yes(&self) -> bool {
+        self.unprompted || self.pending.is_program_prompt()
+    }
 }
 
 /// btctl new의 띄우기 값(#115): 키 묶음의 새 탭처럼 설정(`base`: command·working-directory)에서 시작하고,
@@ -1437,8 +1446,8 @@ pub struct App {
     update_offer: Option<crate::update::Offer>,
     /// 받아 확인해 둔 새 앱. 끝낼 때 지금 묶음과 맞바꾼다(#1231)
     update_prepared: Option<crate::self_update::Prepared>,
-    /// 눌러서 받기 시작했다: 준비되면 다시 시작한다
-    update_restart_when_ready: bool,
+    /// 눌러서 받기 시작한 창과, 준비되면 스스로 다시 시작해도 되는지(#1231)
+    update_asked: Option<update_flow::Asked>,
     /// 새 판 확인이 돌고 있다
     update_checking: bool,
     /// 켠 뒤 확인 주기를 시작했다
@@ -1549,7 +1558,7 @@ impl App {
             quit_deadline: None,
             update_offer: None,
             update_prepared: None,
-            update_restart_when_ready: false,
+            update_asked: None,
             update_checking: false,
             update_started: false,
             relaunch_app: None,
@@ -3273,6 +3282,7 @@ impl App {
             message,
             yes,
             shown: Instant::now(),
+            unprompted: false,
         });
         self.sync_confirm_ime();
         self.request_redraw();
@@ -4168,7 +4178,7 @@ impl App {
             return false;
         }
         let plain = !(self.mods.super_key() || self.mods.control_key() || self.mods.alt_key());
-        let yes = if self.w.confirm.as_ref().is_some_and(|c| c.pending.is_program_prompt()) {
+        let yes = if self.w.confirm.as_ref().is_some_and(Confirm::enter_is_not_yes) {
             // 프로그램의 출력이 띄운 막대: Enter는 허용이 아니다. y는 막대가 뜬 지 잠깐 뒤에만(ADR-019)
             let shown_for = self.w.confirm.as_ref().map_or(Duration::ZERO, |c| c.shown.elapsed());
             let key = match &event.logical_key {
@@ -7968,7 +7978,7 @@ impl App {
         };
         // 확인 막대의 글과 키 안내 줄
         let confirm = self.w.confirm.as_ref().map(|c| {
-            let hint = if c.pending.is_program_prompt() {
+            let hint = if c.enter_is_not_yes() {
                 format!("y {}    n·esc 거절", c.yes)
             } else {
                 format!("↩ {}    esc {}", c.yes, c.pending.no_label())
@@ -9472,7 +9482,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::UpdateInstalled { version, result } => self.on_update_installed(version, result),
             UserEvent::UpdateVerifying { version } => self.on_update_verifying(version),
             UserEvent::UpdatePrepared { version, result } => {
-                // 다시 시작 확인 막대는 보고 있는 창에 띄운다
+                // 보고 있는 창을 지금 창으로(스스로 다시 시작할지는 그 창이 누른 창인지로 가른다)
                 if let Some(w) = self.last_focused {
                     self.switch_to(w);
                 }
@@ -9672,6 +9682,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let was_focused = self.w.focused;
                 self.w.focused = focused;
                 if focused {
+                    self.update_on_window_focus();
                     self.sync_float_menu();
                 }
                 if !focused {
@@ -10929,6 +10940,19 @@ mod tests {
     }
 
     /// kitty 클립보드 확인(#325)도 프로그램의 출력이 띄운 막대라 Enter로 허용하지 않고, 그 칸에 매인다
+    #[test]
+    fn 저절로_뜬_끝내기_막대는_enter로_허용하지_않는다() {
+        let bar = |unprompted| Confirm {
+            pending: Pending::Quit,
+            message: String::new(),
+            yes: "끝내기",
+            shown: Instant::now(),
+            unprompted,
+        };
+        assert!(bar(true).enter_is_not_yes());
+        assert!(!bar(false).enter_is_not_yes(), "사람이 끝내기를 누른 막대는 전과 같다");
+    }
+
     #[test]
     fn kitty_clipboard_prompts_need_y_and_bind_to_their_pane() {
         let read = Pending::KittyRead {

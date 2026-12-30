@@ -253,14 +253,16 @@ pub fn bundle_of_exe(exe: &Path) -> Option<&Path> {
 /// 앱 묶음 자리인데 직접 교체를 하지 못할 때의 이유
 pub const WHY_TRANSLOCATED: &str = "macOS가 앱을 임시 자리에서 실행하고 있어(App Translocation) 바꿀 수 없습니다. Applications 폴더로 옮긴 뒤 다시 여세요";
 pub const WHY_NOT_WRITABLE: &str = "앱이 든 폴더에 쓸 수 없어 바꿀 수 없습니다";
+pub const WHY_NO_SWAP: &str = "앱이 든 디스크가 두 폴더를 한 번에 맞바꾸지 못해 바꿀 수 없습니다";
 
 /// 설치 방법 판단. `exe`는 실행 파일의 실제 경로, `brew`는 찾은 brew, `macos`는 macOS인가,
-/// `writable`은 그 폴더에 쓸 수 있는가. 둘째 값은 `Manual`인 이유(말할 것이 있을 때)
+/// `writable`은 그 폴더에 쓸 수 있는가, `swappable`은 그 폴더에서 `RENAME_SWAP`이 되는가. 둘째 값은 `Manual`인 이유(말할 것이 있을 때)
 pub fn install_method(
     exe: &Path,
     brew: Option<&Path>,
     macos: bool,
     writable: impl Fn(&Path) -> bool,
+    swappable: impl Fn(&Path) -> bool,
 ) -> (InstallMethod, Option<&'static str>) {
     if exe.starts_with("/opt/homebrew/Cellar/kkaebi") || exe.starts_with("/usr/local/Cellar/kkaebi") {
         let method = if brew.is_some() {
@@ -279,6 +281,9 @@ pub fn install_method(
     // 묶음을 옮기려면 묶음 자신(`..`이 바뀐다)과 그 부모 폴더에 쓸 수 있어야 한다
     if !app.parent().is_some_and(&writable) || !writable(app) {
         return (InstallMethod::Manual, Some(WHY_NOT_WRITABLE));
+    }
+    if !app.parent().is_some_and(swappable) {
+        return (InstallMethod::Manual, Some(WHY_NO_SWAP));
     }
     (InstallMethod::Direct, None)
 }
@@ -377,6 +382,46 @@ pub fn code_requirement() -> String {
 /// 성공하므로 종료 코드만 보지 않고 출처 줄을 본다
 pub fn notarized(success: bool, output: &str) -> bool {
     success && output.lines().any(|l| l.trim() == "source=Notarized Developer ID")
+}
+
+/// `14`, `14.0`, `26.3.1`을 비교할 수 있게 세 자리로
+fn os_version(s: &str) -> Option<[u64; 3]> {
+    let mut out = [0; 3];
+    let mut parts = s.trim().split('.');
+    for slot in &mut out {
+        match parts.next() {
+            Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => *slot = p.parse().ok()?,
+            Some(_) => return None,
+            None => break,
+        }
+    }
+    (parts.next().is_none() && !s.trim().is_empty()).then_some(out)
+}
+
+/// 새 앱의 `LSMinimumSystemVersion`(`min`)이 지금 macOS(`os`) 이하인가. 새 앱에 적혀 있지 않으면 따지지 않는다
+pub fn check_min_os(min: Option<&str>, os: &str) -> Result<(), String> {
+    let Some(min) = min else { return Ok(()) };
+    match (os_version(min), os_version(os)) {
+        (Some(need), Some(have)) if need <= have => Ok(()),
+        (Some(_), Some(_)) => Err(format!(
+            "새 판은 macOS {} 이상이 필요합니다(지금 {})",
+            crate::proto::printable(min),
+            crate::proto::printable(os)
+        )),
+        _ => Err("새 판이 요구하는 macOS 판을 확인하지 못했습니다".into()),
+    }
+}
+
+/// 눌러서 시작한 업데이트가 준비됐을 때 스스로 다시 시작해도 되는가. 누른 창을 앞에서 그대로 보고 있고
+/// 알림 창이 열려 있으며 다른 확인 막대가 없을 때만. 아니면 알약으로 두고 사람이 누르기를 기다린다
+pub fn may_auto_restart<W: PartialEq>(
+    asked_in: &W,
+    watching: Option<&W>,
+    focused: bool,
+    dialog_open: bool,
+    bar_open: bool,
+) -> bool {
+    watching == Some(asked_in) && focused && dialog_open && !bar_open
 }
 
 /// 준비한 사본의 `Info.plist`: 우리 앱이고, 알린 판이며, 지금 판보다 높다
@@ -755,34 +800,42 @@ mod tests {
         let cellar_intel = Path::new("/usr/local/Cellar/kkaebi/0.127.2/bin/kkaebi");
         let yes = |_: &Path| true;
         let direct = (InstallMethod::Direct, None);
-        assert_eq!(install_method(app, Some(brew), true, yes), direct);
-        assert_eq!(install_method(app, None, true, yes), direct, "brew가 없어도 된다");
+        assert_eq!(install_method(app, Some(brew), true, yes, yes), direct);
+        assert_eq!(install_method(app, None, true, yes, yes), direct, "brew가 없어도 된다");
         let home = Path::new("/x/Apps/깨비.app/Contents/MacOS/kkaebi");
-        assert_eq!(install_method(home, None, true, yes), direct);
+        assert_eq!(install_method(home, None, true, yes, yes), direct);
         assert_eq!(
-            install_method(app, Some(brew), false, yes).0,
+            install_method(app, Some(brew), false, yes, yes).0,
             InstallMethod::Manual,
             "macOS 밖"
         );
         assert_eq!(
-            install_method(app, None, true, |p| p != Path::new("/Applications")),
+            install_method(app, None, true, |p| p != Path::new("/Applications"), yes),
             (InstallMethod::Manual, Some(WHY_NOT_WRITABLE))
         );
         assert_eq!(
-            install_method(app, None, true, |p| p != Path::new("/Applications/Kkaebi.app")),
+            install_method(app, None, true, |p| p != Path::new("/Applications/Kkaebi.app"), yes),
             (InstallMethod::Manual, Some(WHY_NOT_WRITABLE))
+        );
+        assert_eq!(
+            install_method(app, None, true, yes, |_| false),
+            (InstallMethod::Manual, Some(WHY_NO_SWAP)),
+            "맞바꾸기를 지원하지 않는 볼륨"
         );
         let moved = Path::new("/private/var/folders/x/T/AppTranslocation/1-2/d/Kkaebi.app/Contents/MacOS/kkaebi");
         assert_eq!(
-            install_method(moved, None, true, yes),
+            install_method(moved, None, true, yes, yes),
             (InstallMethod::Manual, Some(WHY_TRANSLOCATED))
         );
-        assert_eq!(install_method(cellar, Some(brew), true, yes).0, InstallMethod::Formula);
         assert_eq!(
-            install_method(cellar_intel, Some(brew), false, yes).0,
+            install_method(cellar, Some(brew), true, yes, yes).0,
             InstallMethod::Formula
         );
-        assert_eq!(install_method(cellar, None, true, yes).0, InstallMethod::Manual);
+        assert_eq!(
+            install_method(cellar_intel, Some(brew), false, yes, yes).0,
+            InstallMethod::Formula
+        );
+        assert_eq!(install_method(cellar, None, true, yes, yes).0, InstallMethod::Manual);
         // 묶음이 아닌 자리
         for p in [
             "/x/target/debug/kkaebi",
@@ -791,11 +844,43 @@ mod tests {
             "/opt/homebrew/Cellar/kkaebi-extra/1/bin/kkaebi",
         ] {
             assert_eq!(
-                install_method(Path::new(p), Some(brew), true, yes),
+                install_method(Path::new(p), Some(brew), true, yes, yes),
                 (InstallMethod::Manual, None),
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn 누른_창을_그대로_보고_있을_때만_스스로_다시_시작한다() {
+        let ok = may_auto_restart(&1, Some(&1), true, true, false);
+        assert!(ok);
+        assert!(
+            !may_auto_restart(&1, Some(&2), true, true, false),
+            "다른 창을 보고 있다"
+        );
+        assert!(!may_auto_restart(&1, None, true, true, false));
+        assert!(
+            !may_auto_restart(&1, Some(&1), false, true, false),
+            "다른 앱을 쓰고 있다"
+        );
+        assert!(!may_auto_restart(&1, Some(&1), true, false, false), "알림 창을 닫았다");
+        assert!(
+            !may_auto_restart(&1, Some(&1), true, true, true),
+            "다른 확인 막대가 있다"
+        );
+    }
+
+    #[test]
+    fn 새_앱이_더_높은_macos를_요구하면_거절한다() {
+        assert!(check_min_os(Some("14.0"), "14.0").is_ok());
+        assert!(check_min_os(Some("14.0"), "26.3.1").is_ok());
+        assert!(check_min_os(Some("14"), "14.0.0").is_ok());
+        assert!(check_min_os(None, "14.0").is_ok());
+        assert!(check_min_os(Some("14.1"), "14.0.9").is_err());
+        assert!(check_min_os(Some("27.0"), "26.3.1").unwrap_err().contains("27.0"));
+        assert!(check_min_os(Some("최신"), "14.0").is_err());
+        assert!(check_min_os(Some("14.0"), "").is_err());
     }
 
     #[test]

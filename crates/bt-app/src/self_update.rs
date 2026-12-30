@@ -8,6 +8,7 @@
 #![cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code, unused_imports))]
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use bt_core::update::{self as core_upd, Release};
 
@@ -44,6 +45,11 @@ pub struct Tools {
     spctl: PathBuf,
     plutil: PathBuf,
     shasum: PathBuf,
+    sw_vers: PathBuf,
+    /// DMG를 받아 붙이는 임시 폴더를 만들 곳. 앱이 든 볼륨이 아니라 이 컴퓨터의 임시 폴더
+    work_root: PathBuf,
+    /// `curl`(자체 상한) 밖의 명령 하나가 쓸 수 있는 시간
+    limit: Duration,
 }
 
 impl Tools {
@@ -56,6 +62,9 @@ impl Tools {
             spctl: "/usr/sbin/spctl".into(),
             plutil: "/usr/bin/plutil".into(),
             shasum: "/usr/bin/shasum".into(),
+            sw_vers: "/usr/bin/sw_vers".into(),
+            work_root: std::env::temp_dir(),
+            limit: Duration::from_secs(120),
         }
     }
 }
@@ -85,15 +94,17 @@ impl Delivery {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-pub use imp::{apply, cleanup, discard, prepare, take_error, writable};
+pub use imp::{apply, cleanup, discard, prepare, swappable, take_error, writable};
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod imp {
     use super::*;
     use std::fs::File;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     use std::process::{Command, Output, Stdio};
+    use std::sync::mpsc::Receiver;
+    use std::time::Instant;
 
     use rustix::fs::{Access, CWD, FlockOperation, RenameFlags};
 
@@ -109,17 +120,80 @@ mod imp {
         rustix::fs::access(path, Access::WRITE_OK).is_ok()
     }
 
-    fn run(program: &Path, args: &[&std::ffi::OsStr]) -> Result<Output, String> {
-        Command::new(program)
+    /// `dir`에서 두 폴더를 한 번에 맞바꿀 수 있는가(`RENAME_SWAP`). 빈 폴더 둘로 해 보고 지운다
+    pub fn swappable(dir: &Path) -> bool {
+        let name = |side: &str| {
+            dir.join(format!(
+                "{}probe-{}-{}-{side}",
+                core_upd::STAGING_PREFIX,
+                std::process::id(),
+                nanos()
+            ))
+        };
+        let (a, b) = (name("a"), name("b"));
+        let ok = std::fs::create_dir(&a).is_ok()
+            && std::fs::create_dir(&b).is_ok()
+            && rustix::fs::renameat_with(CWD, &a, CWD, &b, RenameFlags::EXCHANGE).is_ok();
+        let _ = std::fs::remove_dir(&a);
+        let _ = std::fs::remove_dir(&b);
+        ok
+    }
+
+    fn nanos() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    }
+
+    /// 명령을 돌린다. `limit`을 넘기면 끝내고 오류
+    fn run(program: &Path, args: &[&std::ffi::OsStr], limit: Duration) -> Result<Output, String> {
+        let name = program.display();
+        let fail = |e: std::io::Error| format!("{name}를 실행하지 못했습니다: {e}");
+        let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("{}를 실행하지 못했습니다: {e}", program.display()))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(fail)?;
+        // 출력이 파이프를 채워 멈추지 않게 따로 읽는다
+        fn drain(from: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut from) = from {
+                    let _ = from.read_to_end(&mut buf);
+                }
+                let _ = tx.send(buf);
+            });
+            rx
+        }
+        let (stdout, stderr) = (drain(child.stdout.take()), drain(child.stderr.take()));
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(fail)? {
+                break status;
+            }
+            if start.elapsed() >= limit {
+                let _ = child.kill();
+                let _ = child.wait();
+                log::warn!("업데이트: {name}이(가) {limit:?} 안에 끝나지 않아 끝냈습니다");
+                return Err(format!("{name}이(가) 시간 안에 끝나지 않았습니다"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // 명령이 남긴 다른 프로세스가 파이프를 쥐고 있어도 기다리지 않는다
+        let read = |rx: Receiver<Vec<u8>>| rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        Ok(Output {
+            status,
+            stdout: read(stdout),
+            stderr: read(stderr),
+        })
     }
 
     /// 성공해야 하는 명령. 실패하면 `what`을 이유로 하고 출력은 로그에 남긴다
-    fn must(program: &Path, args: &[&std::ffi::OsStr], what: &str) -> Result<Output, String> {
-        let out = run(program, args)?;
+    fn must(program: &Path, args: &[&std::ffi::OsStr], what: &str, limit: Duration) -> Result<Output, String> {
+        let out = run(program, args, limit)?;
         if out.status.success() {
             return Ok(out);
         }
@@ -158,6 +232,7 @@ mod imp {
             &tools.plutil,
             args!["-extract", key, "raw", "-o", "-", file],
             "Info.plist를 읽지 못했습니다",
+            tools.limit,
         )?;
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     }
@@ -177,8 +252,9 @@ mod imp {
             &tools.codesign,
             args!["--verify", "--deep", "--strict", "-R", requirement, app],
             "받은 앱의 서명이 깨비의 것이 아닙니다",
+            tools.limit,
         )?;
-        let out = run(&tools.spctl, args!["-a", "-t", "exec", "-vv", app])?;
+        let out = run(&tools.spctl, args!["-a", "-t", "exec", "-vv", app], tools.limit)?;
         let text = format!(
             "{}\n{}",
             String::from_utf8_lossy(&out.stdout),
@@ -190,33 +266,49 @@ mod imp {
         }
         let id = plist(tools, app, "CFBundleIdentifier")?;
         let version = plist(tools, app, "CFBundleShortVersionString")?;
-        core_upd::check_staged(&id, &version, expected, current)
+        core_upd::check_staged(&id, &version, expected, current)?;
+        let min = plist(tools, app, "LSMinimumSystemVersion").ok();
+        let os = must(
+            &tools.sw_vers,
+            args!["-productVersion"],
+            "macOS 판을 읽지 못했습니다",
+            tools.limit,
+        )?;
+        core_upd::check_min_os(min.as_deref(), String::from_utf8_lossy(&os.stdout).trim())
     }
 
-    /// DMG를 `staging`에 받아 크기와 sha256을 보고, 안의 앱을 `staging`에 복사해 그 사본을 확인한다
+    /// DMG를 `work`에 받아 크기와 sha256을 보고, 안의 앱을 `staging`에 복사해 그 사본을 확인한다
     fn fill(
         tools: &Tools,
         release: &Release,
         current: &str,
+        work: &Path,
         staging: &Path,
         progress: &dyn Fn(Stage),
     ) -> Result<(), String> {
         let plan = core_upd::download_plan(release)?;
         progress(Stage::Downloading);
-        let dmg = staging.join("download.dmg");
+        let dmg = work.join("download.dmg");
         let argv = core_upd::download_curl_argv(&plan, current, &dmg);
         let argv: Vec<&std::ffi::OsStr> = argv.iter().map(AsRef::as_ref).collect();
-        must(&tools.curl, &argv, "새 판을 받지 못했습니다")?;
+        // curl은 `--max-time`이 먼저 끊는다
+        let curl_limit = Duration::from_secs(660);
+        must(&tools.curl, &argv, "새 판을 받지 못했습니다", curl_limit)?;
         progress(Stage::Verifying);
         let size = std::fs::metadata(&dmg)
             .map_err(|e| format!("받은 파일이 없습니다: {e}"))?
             .len();
-        let sum = must(&tools.shasum, args!["-a", "256", dmg], "sha256을 계산하지 못했습니다")?;
+        let sum = must(
+            &tools.shasum,
+            args!["-a", "256", dmg],
+            "sha256을 계산하지 못했습니다",
+            tools.limit,
+        )?;
         core_upd::check_download(&plan, size, &String::from_utf8_lossy(&sum.stdout))?;
 
-        let mnt = staging.join("mnt");
-        std::fs::create_dir(&mnt).map_err(|e| format!("준비 폴더를 만들지 못했습니다: {e}"))?;
-        must(
+        let mnt = work.join("mnt");
+        std::fs::create_dir(&mnt).map_err(|e| format!("임시 폴더를 만들지 못했습니다: {e}"))?;
+        let attached = must(
             &tools.hdiutil,
             args![
                 "attach",
@@ -228,13 +320,20 @@ mod imp {
                 dmg
             ],
             "DMG를 열지 못했습니다",
-        )?;
+            tools.limit,
+        );
+        if let Err(why) = attached {
+            // 시간 상한에 걸려 끊었어도 붙었을 수 있다
+            detach(tools, &mnt);
+            return Err(why);
+        }
         let source = mnt.join(APP_NAME);
         let copied = if real_dir(&source) {
             must(
                 &tools.ditto,
                 args![source, staging.join(APP_NAME)],
                 "새 앱을 복사하지 못했습니다",
+                tools.limit,
             )
             .map(|_| ())
         } else {
@@ -242,17 +341,13 @@ mod imp {
         };
         detach(tools, &mnt);
         copied?;
-        let _ = std::fs::remove_file(&dmg);
         verify(tools, &staging.join(APP_NAME), &release.version, current)
     }
 
     fn detach(tools: &Tools, mnt: &Path) {
-        if must(&tools.hdiutil, args!["detach", mnt], "DMG를 꺼내지 못했습니다").is_err() {
-            let _ = must(
-                &tools.hdiutil,
-                args!["detach", "-force", mnt],
-                "DMG를 꺼내지 못했습니다",
-            );
+        let what = "DMG를 꺼내지 못했습니다";
+        if must(&tools.hdiutil, args!["detach", mnt], what, tools.limit).is_err() {
+            let _ = must(&tools.hdiutil, args!["detach", "-force", mnt], what, tools.limit);
         }
     }
 
@@ -272,17 +367,14 @@ mod imp {
         let parent = target
             .parent()
             .ok_or_else(|| Error::Failed("앱이 든 폴더를 알 수 없습니다".into()))?;
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let staging = parent.join(format!("{}{}-{nanos}", core_upd::STAGING_PREFIX, std::process::id()));
-        // 만들기 전에 적는다: 도중에 끝나도 다음 실행이 치운다
-        record(state_dir, &staging).map_err(|e| Error::Failed(format!("준비 폴더를 적지 못했습니다: {e}")))?;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&staging)
-            .map_err(|e| Error::Failed(format!("준비 폴더를 만들지 못했습니다: {e}")))?;
-        if let Err(why) = fill(tools, release, current, &staging, progress) {
+        let tag = format!("{}-{}", std::process::id(), nanos());
+        let staging = parent.join(format!("{}{tag}", core_upd::STAGING_PREFIX));
+        let work = tools.work_root.join(format!("{}work-{tag}", core_upd::STAGING_PREFIX));
+        let made = make_private(state_dir, &staging).and_then(|()| make_private(state_dir, &work));
+        let filled = made.and_then(|()| fill(tools, release, current, &work, &staging, progress));
+        // DMG와 붙인 자리는 결과와 상관없이 바로 치운다
+        remove_staging(tools, &work);
+        if let Err(why) = filled {
             remove_staging(tools, &staging);
             return Err(Error::Failed(why));
         }
@@ -292,6 +384,15 @@ mod imp {
             version: release.version.clone(),
             _lock: lock,
         })
+    }
+
+    /// 만들기 전에 적어 두고(도중에 끝나도 다음 실행이 치운다) 0700 폴더를 새로 만든다
+    fn make_private(state_dir: &Path, dir: &Path) -> Result<(), String> {
+        record(state_dir, dir).map_err(|e| format!("준비 폴더를 적지 못했습니다: {e}"))?;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("준비 폴더를 만들지 못했습니다: {e}"))
     }
 
     /// 지금 묶음과 준비한 사본을 한 번에 맞바꾼다(`RENAME_SWAP`). 옛 묶음은 준비 폴더에 남고 다음 실행이 지운다.
@@ -428,6 +529,9 @@ mod other {
     pub fn writable(_: &Path) -> bool {
         false
     }
+    pub fn swappable(_: &Path) -> bool {
+        false
+    }
     pub fn prepare(_: &Tools, _: &Release, _: &str, _: &Path, _: &Path, _: &dyn Fn(Stage)) -> Result<Prepared, Error> {
         Err(Error::Failed("이 운영체제에서는 직접 설치하지 않습니다".into()))
     }
@@ -441,7 +545,7 @@ mod other {
     }
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub use other::{apply, cleanup, discard, prepare, take_error, writable};
+pub use other::{apply, cleanup, discard, prepare, swappable, take_error, writable};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
@@ -516,7 +620,13 @@ mod tests {
             &bin.join("spctl"),
             "[ -f \"$5/Contents/unnotarized\" ] && { echo 'source=Developer ID' >&2; exit 3; }\necho 'source=Notarized Developer ID' >&2",
         );
-        script(&bin.join("plutil"), "grep \"^$2=\" \"$6\" | cut -d= -f2");
+        // 없는 키는 진짜 plutil처럼 실패한다
+        script(
+            &bin.join("plutil"),
+            "grep -q \"^$2=\" \"$6\" || exit 1\ngrep \"^$2=\" \"$6\" | cut -d= -f2",
+        );
+        script(&bin.join("sw_vers"), "echo 15.1");
+        std::fs::create_dir_all(root.join("tmp")).unwrap();
         let tools = Tools {
             curl: bin.join("curl"),
             hdiutil: bin.join("hdiutil"),
@@ -525,6 +635,9 @@ mod tests {
             spctl: bin.join("spctl"),
             plutil: bin.join("plutil"),
             shasum: "/usr/bin/shasum".into(),
+            sw_vers: bin.join("sw_vers"),
+            work_root: root.join("tmp"),
+            limit: Duration::from_secs(30),
         };
         let state = root.join("state");
         Fix {
@@ -579,6 +692,11 @@ mod tests {
             assert!(err.message().contains(why), "{err:?}");
             assert_eq!(self.installed(), CURRENT);
             assert!(self.leftovers().is_empty(), "{:?}", self.leftovers());
+            self.no_work_left();
+        }
+
+        fn no_work_left(&self) {
+            assert_eq!(std::fs::read_dir(self.root.join("tmp")).unwrap().count(), 0);
         }
     }
 
@@ -592,6 +710,7 @@ mod tests {
         .unwrap();
         assert_eq!(*stages.borrow(), [Stage::Downloading, Stage::Verifying]);
         assert_eq!(f.installed(), CURRENT, "준비만으로는 바꾸지 않는다");
+        f.no_work_left();
         let mode = std::fs::metadata(&p.staging).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         apply(&f.tools, p, CURRENT, &f.state).unwrap();
@@ -756,6 +875,65 @@ mod tests {
         assert!(victim.join("keep").exists());
         assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
         assert!(!f.state.join("update-staging").exists());
+    }
+
+    #[test]
+    fn dmg는_앱_옆이_아니라_임시_폴더에_받아_붙인다() {
+        let f = fix("workdir");
+        let r = f.root.display().to_string();
+        script(
+            &f.tools.hdiutil,
+            &format!(
+                "if [ \"$1\" = attach ]; then echo \"$6 $7\" > '{r}/mounted'; cp -R '{r}/dmg/.' \"$6\"; else rm -rf \"$2\"/*; fi"
+            ),
+        );
+        let p = f.prepare(&f.release()).unwrap();
+        let seen = std::fs::read_to_string(f.root.join("mounted")).unwrap();
+        let inside = f.root.join("tmp").display().to_string();
+        assert!(seen.split(' ').all(|path| path.starts_with(&inside)), "{seen}");
+        discard(&f.tools, p);
+    }
+
+    #[test]
+    fn 새_앱이_더_높은_macos를_요구하면_설치하지_않는다() {
+        let f = fix("minos");
+        let plist = f.root.join("dmg/Kkaebi.app/Contents/Info.plist");
+        let base = std::fs::read_to_string(&plist).unwrap();
+        std::fs::write(&plist, format!("{base}LSMinimumSystemVersion=16.0\n")).unwrap();
+        f.rejected(&f.release(), "macOS 16.0 이상");
+        std::fs::write(&plist, format!("{base}LSMinimumSystemVersion=14.0\n")).unwrap();
+        assert!(f.prepare(&f.release()).is_ok());
+    }
+
+    #[test]
+    fn 확인_명령이_멈추면_시간_상한에서_끊고_전_앱을_둔다() {
+        for tool in ["codesign", "spctl"] {
+            let mut f = fix(&format!("hang-{tool}"));
+            f.tools.limit = Duration::from_secs(1);
+            script(&f.root.join("bin").join(tool), "exec sleep 20");
+            let start = std::time::Instant::now();
+            f.rejected(&f.release(), "시간 안에");
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "{tool}: {:?}",
+                start.elapsed()
+            );
+        }
+        // 교체 직전 확인이 멈춰도 바꾸지 않는다
+        let mut f = fix("hang-apply");
+        let p = f.prepare(&f.release()).unwrap();
+        f.tools.limit = Duration::from_secs(1);
+        script(&f.tools.codesign, "exec sleep 20");
+        assert!(apply(&f.tools, p, CURRENT, &f.state).unwrap_err().contains("시간 안에"));
+        assert_eq!(f.installed(), CURRENT);
+    }
+
+    #[test]
+    fn 맞바꾸기를_해_보고_흔적을_남기지_않는다() {
+        let f = fix("probe");
+        assert!(swappable(&f.root.join("apps")));
+        assert!(!swappable(&f.root.join("없는 폴더")));
+        assert!(f.leftovers().is_empty());
     }
 
     /// 진짜 `codesign`: 서명이 없거나 임시 서명한 앱은 서명 요구를 통과하지 못한다
