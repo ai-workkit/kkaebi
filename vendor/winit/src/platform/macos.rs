@@ -741,6 +741,25 @@ pub fn set_metal_layer_srgb(window: &crate::window::Window) -> bool {
     crate::platform_impl::layer_colorspace::set_metal_layer_srgb(handle.ns_view.as_ptr().cast())
 }
 
+/// Like [`set_metal_layer_srgb`], but tags the window's `CAMetalLayer` with the color space of the display the window
+/// is on, so values are sent to the screen unconverted (the default `window-colorspace = display-p3`). Call it after
+/// every `Surface::configure` and when the window may have moved to another screen. b-terminal(#1226)
+#[cfg(feature = "rwh_06")]
+pub fn set_metal_layer_screen_color_space(window: &crate::window::Window) -> bool {
+    use rwh_06::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return false;
+    };
+    crate::platform_impl::layer_colorspace::set_metal_layer_screen_color_space(handle.ns_view.as_ptr().cast())
+}
+
+/// Headless view for testing the two functions above. b-terminal(#1226)
+#[doc(hidden)]
+pub use crate::platform_impl::layer_colorspace::{DetachedMetalView, LayerColorSpace};
+
 pub use crate::platform_impl::scripting::{
     input_action_is_release as script_input_action_is_release, ScriptCommand, ScriptConfig, ScriptMomentum, ScriptMouseButton,
     ScriptRefresh, ScriptReply, ScriptSnapshot, ScriptSplit, ScriptTab, ScriptTarget, ScriptTerminal, ScriptTicket, ScriptWindow,

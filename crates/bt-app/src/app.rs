@@ -6535,35 +6535,28 @@ impl App {
             std::env::var("BT_GPU").ok().as_deref(),
             crate::render_path::GPU_BY_DEFAULT,
             || {
-                // `srgb`면 macOS는 창 레이어에 sRGB 색 공간을 직접 단다(#632, 추가 텍스처 없음). 달지 못하면 surface를 Display P3로 열고
-                // 마지막 변환 패스를 둔다(surface가 Display P3를 안 주면 `None`, CPU 길로 간다)
+                // macOS는 창 레이어에 색 공간을 직접 단다. 기본은 창이 있는 화면의 것(#1226, CPU 길의 ADR-009와 같은 뜻),
+                // `srgb`면 sRGB(#632). `srgb`를 달지 못하면 surface를 Display P3로 열고 마지막 변환 패스를 둔다
+                // (surface가 Display P3를 안 주면 `None`, CPU 길로 간다)
                 #[cfg(target_os = "macos")]
-                if colorspace_srgb {
-                    let layer_window = window.clone();
-                    return bt_gpu::GpuRenderer::new_for_window_srgb(
-                        window.clone(),
-                        (size.width, size.height),
-                        transparent_gpu,
-                        self.config.window_vsync,
-                        std::sync::Arc::new(move || winit::platform::macos::set_metal_layer_srgb(&layer_window)),
-                    )
-                    .map(Box::new);
-                }
-                if colorspace_srgb {
-                    bt_gpu::GpuRenderer::new_for_window_srgb_p3(
-                        window.clone(),
-                        (size.width, size.height),
-                        transparent_gpu,
-                        self.config.window_vsync,
-                    )
-                } else {
-                    bt_gpu::GpuRenderer::new_for_window_with(
-                        window.clone(),
-                        (size.width, size.height),
-                        transparent_gpu,
-                        self.config.window_vsync,
-                    )
-                }
+                let layer = {
+                    use winit::platform::macos::{set_metal_layer_screen_color_space, set_metal_layer_srgb};
+                    let (srgb_window, screen_window) = (window.clone(), window.clone());
+                    Some(bt_gpu::LayerHooks {
+                        srgb: std::sync::Arc::new(move || set_metal_layer_srgb(&srgb_window)),
+                        screen: std::sync::Arc::new(move || set_metal_layer_screen_color_space(&screen_window)),
+                    })
+                };
+                #[cfg(not(target_os = "macos"))]
+                let layer = None;
+                bt_gpu::GpuRenderer::new_for_window_colorspace(
+                    window.clone(),
+                    (size.width, size.height),
+                    transparent_gpu,
+                    self.config.window_vsync,
+                    colorspace_srgb,
+                    layer,
+                )
                 .map(Box::new)
             },
         );
@@ -9597,8 +9590,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.resize_all();
                 self.recheck_link_confirm();
             }
-            // 다른 화면으로 옮겨 갔을 수 있다. 다시 그리지 않고 올리기만 해 softbuffer가 그 화면의 색 공간을 고르게 한다(#97)
+            // 다른 화면으로 옮겨 갔을 수 있다. 다시 그리지 않고 올리기만 해 softbuffer가 그 화면의 색 공간을 고르게 한다(#97).
+            // GPU 길은 레이어에 단 화면 색 공간을 지금 화면의 것으로 바꾼다(#1226)
             WindowEvent::Moved(_) => {
+                if let Some(gpu) = self.w.gfx.as_ref().and_then(|g| g.gpu.as_ref()) {
+                    gpu.refresh_layer_color();
+                }
                 self.w.force_present = true;
                 self.request_redraw();
             }

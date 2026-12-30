@@ -10,5 +10,7 @@ pub mod shadertoy;
 
 pub use atlas::{Atlas, Full};
 pub use renderer::{CompileStages, FrameTimings, GpuRenderer, PixelRect, ShaderRegion, ShaderWaker};
-pub use renderer::{GpuMemory, LayerMemory, LayerSrgbHook, LayerUpdate, PaneDraw, PresentOutcome, SrgbPath, srgb_path};
+pub use renderer::{
+    GpuMemory, LayerHooks, LayerMemory, LayerSrgbHook, LayerUpdate, PaneDraw, PresentOutcome, SrgbPath, srgb_path,
+};
 pub use shadertoy::{CustomShaderSource, ShaderUniforms};

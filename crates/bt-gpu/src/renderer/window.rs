@@ -12,9 +12,17 @@ use crate::pacing::{
 };
 use bt_core::AlphaBlending;
 
-/// surface를 설정한 뒤 창의 레이어에 sRGB 색 공간을 다는 함수(#632). 성공하면 참. wgpu는 `configure`마다 레이어 색 공간을 다시 쓰므로
+/// surface를 설정한 뒤 창의 레이어에 색 공간을 다는 함수(#632, #1226). 성공하면 참. wgpu는 `configure`마다 레이어 색 공간을 다시 쓰므로
 /// (wgpu-hal 30 metal `configure`) 설정할 때마다 부른다. 앱이 창(vendor winit)을 잡고 넘긴다
 pub type LayerSrgbHook = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// 창 레이어에 색 공간을 다는 함수들. 앱이 창을 잡고 넘긴다
+pub struct LayerHooks {
+    /// sRGB(`window-colorspace = srgb`)
+    pub srgb: LayerSrgbHook,
+    /// 창이 있는 화면의 색 공간(기본 `display-p3`, #1226)
+    pub screen: LayerSrgbHook,
+}
 
 /// `window-colorspace = srgb`를 GPU 길에서 맞추는 방법(#632)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,10 +53,18 @@ pub fn srgb_path(layer_applied: bool, p3_supported: bool) -> SrgbPath {
     }
 }
 
+/// 설정한 surface의 레이어에 달고 있는 것
+enum LayerTag {
+    /// `window-colorspace = srgb`: sRGB
+    Srgb(LayerSrgbHook),
+    /// 기본 `display-p3`: 창이 있는 화면의 색 공간(#1226). 색은 맞추지 않고, 태그만 붙인다
+    Screen(LayerSrgbHook),
+}
+
 /// `open_window`가 받는 `window-colorspace`
 enum Srgb {
-    /// 맞추지 않는다(기본 `display-p3`)
-    Off,
+    /// 맞추지 않는다(기본 `display-p3`). 함수가 있으면 레이어에 화면 색 공간을 단다
+    Off(Option<LayerSrgbHook>),
     /// `srgb`. 레이어에 직접 달 함수가 있으면 먼저 시도한다
     On(Option<LayerSrgbHook>),
 }
@@ -72,18 +88,22 @@ pub(super) struct WindowSurface {
     visibility: SurfaceVisibility,
     /// `window-colorspace = srgb`(#466): surface를 Display P3로 두고 마지막에 sRGB 값을 P3 값으로 바꿔 쓴다. 꺼져 있으면 없다
     p3: Option<P3Out>,
-    /// `srgb`를 레이어에 직접 달았다면 그 함수(#632). `configure`가 레이어 색 공간을 지우므로 설정할 때마다 다시 부른다
-    layer_srgb: Option<LayerSrgbHook>,
+    /// 레이어에 색 공간을 직접 다는 함수(#632, #1226). `configure`가 레이어 색 공간을 지우므로 설정할 때마다 다시 부른다
+    layer_tag: Option<LayerTag>,
 }
 
 impl WindowSurface {
-    /// surface를 설정하고, 레이어 색 공간 길이면 sRGB를 다시 단다
+    /// surface를 설정하고, 레이어에 다는 색 공간이 있으면 다시 단다
     fn configure(&self, device: &wgpu::Device) {
         self.surface.configure(device, &self.config);
-        if let Some(apply) = &self.layer_srgb {
-            if !apply() {
+        match &self.layer_tag {
+            Some(LayerTag::Srgb(apply)) if !apply() => {
                 log::warn!("window-colorspace = srgb: 창 레이어에 sRGB 색 공간을 다시 달지 못했다");
             }
+            Some(LayerTag::Screen(apply)) if !apply() => {
+                log::warn!("창 레이어에 화면 색 공간을 달지 못했다: 태그 없이 그린다");
+            }
+            _ => {}
         }
     }
 }
@@ -177,7 +197,7 @@ impl GpuRenderer {
         transparent: bool,
         vsync: bool,
     ) -> Option<Self> {
-        Self::open_window(target, size, transparent, vsync, Srgb::Off)
+        Self::open_window(target, size, transparent, vsync, Srgb::Off(None))
     }
 
     /// `window-colorspace = srgb`(#466): `new_for_window_with`에 surface를 Display P3로 설정하고 sRGB 값을 P3 값으로 바꿔 쓰는 길을 더한다
@@ -203,13 +223,39 @@ impl GpuRenderer {
         Self::open_window(target, size, transparent, vsync, Srgb::On(Some(layer_srgb)))
     }
 
+    /// 설정 `window-colorspace`대로 창 렌더러를 연다. `layer`는 창 레이어에 색 공간을 다는 함수들이고 macOS에서만 준다
+    pub fn new_for_window_colorspace(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        size: (u32, u32),
+        transparent: bool,
+        vsync: bool,
+        colorspace_srgb: bool,
+        layer: Option<LayerHooks>,
+    ) -> Option<Self> {
+        match (colorspace_srgb, layer) {
+            (true, Some(hooks)) => Self::new_for_window_srgb(target, size, transparent, vsync, hooks.srgb),
+            (true, None) => Self::new_for_window_srgb_p3(target, size, transparent, vsync),
+            (false, hooks) => Self::open_window(target, size, transparent, vsync, Srgb::Off(hooks.map(|h| h.screen))),
+        }
+    }
+
+    /// 창이 다른 화면으로 옮겨 갔을 수 있을 때 부른다(#1226): 화면 색 공간을 단 창이면 지금 화면의 것으로 다시 단다.
+    /// 같으면 함수가 아무것도 바꾸지 않는다. 달지 못하면 앞의 것이 남는다
+    pub fn refresh_layer_color(&self) {
+        if let Some(LayerTag::Screen(apply)) = self.window.as_ref().and_then(|w| w.layer_tag.as_ref()) {
+            if !apply() {
+                log::debug!("창 레이어에 화면 색 공간을 다시 달지 못했다");
+            }
+        }
+    }
+
     /// 지금 창이 `srgb`를 맞추는 길. `srgb`가 아니면 없다
     pub fn srgb_path(&self) -> Option<SrgbPath> {
         let w = self.window.as_ref()?;
         if w.p3.is_some() {
             Some(SrgbPath::Intermediate)
         } else {
-            w.layer_srgb.as_ref().map(|_| SrgbPath::Layer)
+            matches!(w.layer_tag, Some(LayerTag::Srgb(_))).then_some(SrgbPath::Layer)
         }
     }
 
@@ -235,9 +281,9 @@ impl GpuRenderer {
             return None;
         };
         let p3_supported = caps.color_spaces(format).contains(wgpu::SurfaceColorSpaces::DISPLAY_P3);
-        let (layer_hook, want_srgb) = match srgb {
-            Srgb::Off => (None, false),
-            Srgb::On(hook) => (hook, true),
+        let (layer_hook, screen_hook, want_srgb) = match srgb {
+            Srgb::Off(screen) => (None, screen, false),
+            Srgb::On(hook) => (hook, None, true),
         };
         if want_srgb && layer_hook.is_none() && !p3_supported {
             log::warn!(
@@ -298,12 +344,12 @@ impl GpuRenderer {
                 pacer: FramePacer::new(frame_latency as usize, DEFAULT_REFRESH),
                 visibility: SurfaceVisibility::default(),
                 p3: None,
-                layer_srgb: None,
+                layer_tag: screen_hook.map(LayerTag::Screen),
             }),
         )?;
         let mut me = me;
         if let Some(w) = me.window.as_ref() {
-            w.surface.configure(&me.device, &w.config);
+            w.configure(&me.device);
         }
         log::info!("GPU 창 길: {} ({format:?}, {alpha_mode:?})", me.adapter_name());
         if !want_srgb {
@@ -315,7 +361,7 @@ impl GpuRenderer {
             SrgbPath::Layer => {
                 log::info!("sRGB 색 맞춤: GPU 길(창 레이어 색 공간 sRGB, 추가 텍스처 없음)");
                 if let Some(w) = me.window.as_mut() {
-                    w.layer_srgb = layer_hook;
+                    w.layer_tag = layer_hook.map(LayerTag::Srgb);
                 }
             }
             SrgbPath::Intermediate => {
