@@ -21,6 +21,18 @@ pub(super) struct Asked {
     /// 준비되면 스스로 다시 시작한다. "나중에"를 누르면 꺼진다
     restart: bool,
 }
+
+impl Asked {
+    /// 받는 중에 "나중에"를 눌렀다. 알림 창을 다시 열어도 스스로 다시 시작하지 않는다
+    fn later(&mut self) {
+        self.restart = false;
+    }
+
+    /// 준비가 끝났을 때 스스로 하는 일
+    fn ready_action(self, stayed: bool, focused: bool, dialog_open: bool, bar_open: bool) -> Option<DialogAction> {
+        core_upd::ready_action(stayed, focused, dialog_open, bar_open).filter(|_| self.restart)
+    }
+}
 /// 업데이트 상태 파일들이 있는 폴더
 fn update_dir() -> Option<std::path::PathBuf> {
     upd::state_file().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
@@ -294,7 +306,7 @@ impl App {
         // 받는 중에 "나중에"를 누르면 준비가 끝나도 스스로 다시 시작하지 않는다
         if action == DialogAction::Later {
             if let Some(a) = self.update_asked.as_mut() {
-                a.restart = false;
+                a.later();
             }
         }
         let Some(offer) = self.update_offer.clone() else { return };
@@ -442,9 +454,7 @@ impl App {
                     return;
                 };
                 let stayed = self.w.id() == Some(asked.window) && self.last_focused.stayed(asked.window, asked.mark);
-                let action =
-                    core_upd::ready_action(stayed, self.w.focused, self.w.update_dialog, self.w.confirm.is_some())
-                        .filter(|_| asked.restart);
+                let action = asked.ready_action(stayed, self.w.focused, self.w.update_dialog, self.w.confirm.is_some());
                 match action {
                     Some(action) => self.update_action(action, event_loop),
                     // 돌아와 치는 Enter가 "다시 시작"이 되지 않게 알림 창을 닫고 알약으로 둔다
@@ -475,5 +485,24 @@ impl App {
                 log::warn!("다시 시작 도우미를 띄우지 못했습니다: {e}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 나중에를_누르면_알림_창을_다시_열어도_스스로_다시_시작하지_않는다() {
+        let mut asked = Asked {
+            window: WindowId::from(1),
+            mark: 0,
+            restart: true,
+        };
+        let ready = |a: Asked| a.ready_action(true, true, true, false);
+        assert_eq!(ready(asked), Some(DialogAction::AutoRelaunch));
+        asked.later();
+        // 알약으로 다시 연 알림 창(dialog_open)이 있어도
+        assert_eq!(ready(asked), None);
     }
 }
