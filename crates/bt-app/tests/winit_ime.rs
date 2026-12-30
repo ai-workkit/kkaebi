@@ -136,6 +136,33 @@ fn composition_started_and_committed_in_one_key() {
 }
 
 #[test]
+fn text_marked_and_committed_in_one_key_is_not_sent_again_as_a_key() {
+    // 조합 없이 시작해 끝에도 조합이 없는 키: 시작과 끝의 상태가 모두 Ground다
+    let clear: [Call; 3] = [BETWEEN[1], BETWEEN[2], BETWEEN[3]];
+    for (name, after) in clear {
+        let mut view = View::default();
+        view.key(|v| v.mark("ㅎ"));
+        view.key(|v| v.insert("ㅎ"));
+        assert_eq!(view.ime.state(), ImeState::Ground);
+        let sent = view.key(|v| {
+            v.mark(" ");
+            v.insert(" ");
+            after(v);
+        });
+        assert_eq!(sent, [commit(" ")], "뒤에 부른 것: {name}");
+
+        // 명령이 오면 키는 전처럼 앱에 간다
+        let sent = view.key(|v| {
+            v.mark(" ");
+            v.insert(" ");
+            after(v);
+            v.command();
+        });
+        assert_eq!(sent, [commit(" "), Key], "뒤에 부른 것: {name}");
+    }
+}
+
+#[test]
 fn enter_while_composing_commits_and_sends_the_key() {
     for (name, between) in BETWEEN {
         let mut view = composing("안");

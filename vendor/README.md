@@ -254,6 +254,6 @@ alacritty_terminal이 글자 묶음 폭(mode 2027)을 지원하는 판을 내면
 ## winit: 조합 확정 뒤의 insertText(#1225)
 
 - 고친 곳: `src/platform_impl/macos/ime_state.rs`(새 파일, IME 상태 기계), `src/platform_impl/macos/view.rs`의 `insert_text`·`set_marked_text`·`unmark_text`·`do_command_by_selector`·`key_down`·`key_up`·`discard_marked_text`·`set_ime_allowed`(상태를 직접 바꾸던 것을 상태 기계에 맡김), `src/platform_impl/macos/mod.rs`의 `mod ime_state` 한 줄.
-- 바뀐 동작은 하나입니다: 조합 중에 시작한 `keyDown:`이나 그 안에서 이미 확정이 있었던 `keyDown:`의 `insertText`(빈 글·제어 문자 제외)는 `Ime::Commit`으로 넘깁니다. 확정과 다음 글자 사이에 `setMarkedText("")`·`unmarkText`가 오면 상태가 Ground로 돌아가, 다음 글자가 Commit에도 KeyboardInput에도 실리지 않았습니다.
+- 바뀐 동작은 둘입니다. 하나, 확정이 있었던 `keyDown:`은 끝의 상태가 시작과 같아도 `KeyboardInput`을 보내지 않습니다(`doCommandBySelector:`가 오면 보냄). 조합 없이 `setMarkedText(" ")` → `insertText(" ")` → `unmarkText` 순서면 같은 글자가 두 번 갔습니다. 둘, 조합 중에 시작한 `keyDown:`이나 그 안에서 이미 확정이 있었던 `keyDown:`의 `insertText`(빈 글·제어 문자 제외)는 `Ime::Commit`으로 넘깁니다. 확정과 다음 글자 사이에 `setMarkedText("")`·`unmarkText`가 오면 상태가 Ground로 돌아가, 다음 글자가 Commit에도 KeyboardInput에도 실리지 않았습니다.
 - 시험: `crates/bt-app/tests/winit_ime.rs`가 `ime_state.rs`를 `#[path]`로 끌어와 `cargo test --workspace`에서 돕니다(`vendor/`는 작업 공간 밖). winit을 올릴 때 이 파일을 옮기거나 지우면 시험도 함께 고칩니다.
 - 되돌릴 조건: winit이 같은 문제를 고친 판을 내면 지웁니다. 그 전에 한글 2벌식으로 "김"을 조합한 채 `?`를 눌러 두 글자가 한 번에 들어가는지 확인합니다.

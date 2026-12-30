@@ -2498,6 +2498,9 @@
 - 언제: #1225. 한글 2벌식으로 쓰던 중에 찾음
 - 증상: "김"을 조합 중에 `?`나 `/`를 누르면 "김"만 확정되고 누른 글자가 없다. 한 번 더 눌러야 찍힌다
 - 까닭: 입력기의 실제 호출 순서는 기록하지 못했다. 코드를 읽어 세운 가설은 `insertText("김")`과 `insertText("?")` 사이에 `setMarkedText("")`나 `unmarkText`가 오는 순서다. 그러면 상태가 Committed에서 Ground로 돌아가고 조합 글자도 비어 `?`를 버리며, `keyDown:`은 상태가 바뀌었다고 보고 `KeyboardInput`도 보내지 않는다. 이 순서를 넣은 시험에서 고치기 전 코드는 `?`를 잃었다
+- 공개 기록(다른 사람의 환경이며 이 Mac에서 기록한 것이 아니다):
+  - [alacritty #6942](https://github.com/alacritty/alacritty/issues/6942): 한글 조합 뒤에 친 `.`·`,`·`;`·`?`·`!`가 사라져 한 번 더 눌러야 했다는 보고. 댓글의 winit 이벤트 로그에 `Commit("강")` 뒤 빈 `Preedit`이 한 번 더 있고 `.`은 뗌 이벤트만 있다. 뒤의 빈 `Preedit`이 `setMarkedText("")`나 `unmarkText`에서 왔다는 것은 winit 코드를 읽은 추론이다(AppKit 호출 로그는 아니다)
+  - [winit PR #4478](https://github.com/rust-windowing/winit/pull/4478)(확인한 때 병합 전): 조합 확정 뒤 ASCII 글자가 사라지는 것과, 조합 없이 스페이스를 치면 `setMarkedText(" ")` 뒤에 `insertText`가 두 번 와 두 칸이 들어가는 것을 적었다
 - 고침: 조합 중에 시작한 키나 이미 확정이 있었던 키의 `insertText`는 사이에 무엇이 왔든 확정으로 넘긴다(ADR-125, `vendor/winit`의 `ime_state.rs`)
 - 확인하지 않은 것: 실제 키보드로는 확인하지 않았다. 가설과 다른 순서(예: 확정 뒤 `insertText`가 아예 오지 않음)라면 이 고침으로 낫지 않는다
 - 배운 것: 입력기의 호출 사이 상태 하나에 기대면 호출이 하나 끼었을 때 글자가 조용히 사라진다

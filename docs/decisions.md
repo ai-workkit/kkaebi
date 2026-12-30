@@ -5517,11 +5517,13 @@ Ghostty와 다른 점이다.
 - macOS 입력기는 한 번의 `keyDown:` 안에서 `insertText`·`setMarkedText`·`unmarkText`·`doCommandBySelector`를 여러 번 부를 수 있다. winit 패치(vendor/README.md)는 확정 직후의 `insertText`를 상태가 Committed일 때 받았다.
 - 그 사이에 `setMarkedText("")`·`unmarkText`가 오면 상태가 Ground가 되어, 뒤이은 글자가 `Ime::Commit`에도 `KeyboardInput`에도 실리지 않는다.
 - #1225의 "`?`가 사라진다"는 이 모양과 맞지만, 입력기의 실제 호출 순서는 기록하지 못했다.
+- 공개 기록으로는 [alacritty #6942](https://github.com/alacritty/alacritty/issues/6942)(한글 조합 뒤 특수문자가 사라짐)와 [winit PR #4478](https://github.com/rust-windowing/winit/pull/4478)(확인한 때 병합 전, 확정 뒤 ASCII 유실과 조합 없는 스페이스의 두 번 입력)이 있다. 다른 환경의 기록이며 이 Mac에서 기록한 순서가 아니다.
 
 ### 결정
 1. `keyDown:`을 시작할 때 조합 글자가 있었는지와 그 키 안에서 확정이 있었는지를 기억한다. 둘 중 하나면 뒤이은 `insertText`를 `Ime::Commit`으로 넘긴다. 빈 글과 제어 문자는 새 조건으로 넘기지 않고, IME가 꺼져 있으면 넘기지 않는다.
 2. 기억은 `keyDown:`이 끝나면 버린다. 조합도 확정도 없던 키의 `insertText`는 전처럼 `KeyboardInput`으로 간다.
-3. 이 판단을 AppKit을 쓰지 않는 `ime_state.rs`로 옮기고 `view.rs`가 그것을 쓴다.
+3. 확정이 있었던 키는 끝의 상태가 시작과 같아도 `KeyboardInput`을 보내지 않는다. `doCommandBySelector`가 온 키는 전처럼 보낸다.
+4. 이 판단을 AppKit을 쓰지 않는 `ime_state.rs`로 옮기고 `view.rs`가 그것을 쓴다.
 
 ### 검토한 선택지
 - 가운데 호출(`setMarkedText("")`, `unmarkText`)에서 Committed를 지운다는 규칙만 고친다: 고칠 곳은 작지만, 어느 호출이 끼는지 기록하지 못해 다른 호출이면 다시 잃는다.
@@ -5530,8 +5532,11 @@ Ghostty와 다른 점이다.
 ### 감수한 트레이드오프
 - 입력기가 `insertText`로 넘기는 글은 조합 중 키라면 모두 확정 글이 된다. kitty 키보드 프로토콜을 켠 프로그램은 그 글자의 키 이벤트를 받지 못한다(스페이스는 전부터 그랬다).
 - 가운데 호출 뒤에 `insertText`가 아예 오지 않고 `doCommandBySelector`도 없으면 그 키의 글자는 여전히 사라진다. 그 경우를 Enter로 변환만 확정하는 입력기와 가르지 못해 키를 보내지 않는다.
+- 아래 둘은 이 결정 전부터 있던 한계이고 바꾸지 않았다(코드로 읽은 것이며 실제 창에서 확인하지 않았다).
+  - 조합 중에 누른 ⌘ 단축키는 `keyDown:`까지 왔는데 `doCommandBySelector`가 없으면 앱에 가지 않는다.
+  - `keyDown:` 밖에서 오는 `insertText`(그림 문자 창, 받아쓰기)는 조합 글자가 없고 직전 확정도 없으면 버린다.
+- winit PR #4478이 적은 순서(`setMarkedText(" ")` 뒤 `insertText` 두 번)라면 지금 코드는 `Ime::Commit`을 두 번 보낸다. 이 결정 전에도 같았고, 기록하지 못한 순서라 바꾸지 않았다.
 
 ### 확인
 - 시험: `crates/bt-app/tests/winit_ime.rs`(가설 순서와 가운데 호출 네 가지, 스페이스, Enter, 명령 키, 변환 중 키, 후보 선택이 한 번만 가는지, 영문 입력, IME 꺼짐). `cargo test --workspace`라 CI의 세 OS에서 돈다.
 - 실제 키보드로는 확인하지 않았다. 일본어·중국어 입력기의 호출 순서도 기록하지 않았고 시험의 순서는 정해 넣은 것이다.
-
