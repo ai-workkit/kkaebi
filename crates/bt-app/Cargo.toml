@@ -51,7 +51,7 @@ objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, 
 block2 = "0.6"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process", "stdio", "termios"] }
+rustix = { version = "1", features = ["fs", "process", "stdio", "termios"] }
 # `+list-themes` 대화형 화면이 SIGTERM·SIGHUP에도 터미널을 되돌리려고(안전한 flag 등록만 쓴다). alacritty_terminal이 이미 같은 판을 쓴다
 signal-hook = "0.4"
 

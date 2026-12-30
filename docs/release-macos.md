@@ -26,6 +26,8 @@ scripts/bundle-macos.sh --sign "Developer ID Application: 이름 (TEAMID)" --not
 
 환경 변수 `BT_SIGN_IDENTITY`, `BT_NOTARY_PROFILE`로도 줄 수 있습니다.
 
+앱 안의 업데이트(ADR-127)는 릴리스의 `Kkaebi-판.dmg`를 받아 팀 `KR8RWBD6SY`의 Developer ID 서명, 식별자 `com.dj258255.kkaebi`, 공증, `Info.plist`의 판을 확인합니다. 팀이나 식별자를 바꾸거나 공증하지 않은 DMG를 올리면 앞 판에서는 설치되지 않습니다. GitHub가 asset에 붙이는 `digest`도 필요합니다.
+
 ## 계정 없이
 
 옵션 없이 돌리면 하드닝 런타임으로 임시 서명합니다. 이 컴퓨터에서만 뜹니다. 하드닝 런타임에서 앱과 셸이 도는지는 이 방식으로 확인했습니다(아래).

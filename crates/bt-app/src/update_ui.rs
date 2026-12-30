@@ -13,8 +13,8 @@ const BLUE: Rgb = Rgb {
 };
 const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 };
 
-/// 알림 창 아래의 작은 회색 글
-const SIGN_NOTE: &str = "Apple 서명이 없어 설치 뒤 처음 열 때 '그래도 열기'가 다시 필요할 수 있습니다";
+/// 직접 교체의 알림 창 아래 작은 회색 글
+const DIRECT_NOTE: &str = "받은 앱의 Apple 서명과 공증을 확인한 뒤 바꿉니다";
 
 /// 그릴 알림 창의 내용
 #[derive(Debug, Clone, PartialEq)]
@@ -34,9 +34,9 @@ pub struct View {
     pub dialog: Option<DialogView>,
 }
 
-pub fn view(release: &Release, phase: &Phase, method: InstallMethod, dialog_open: bool) -> View {
+pub fn view(release: &Release, phase: &Phase, method: InstallMethod, why: Option<&str>, dialog_open: bool) -> View {
     let pill = match phase {
-        Phase::Installing => format!("설치 중…: {}", release.version),
+        Phase::Installing | Phase::Verifying => format!("업데이트 중…: {}", release.version),
         Phase::Ready => format!("다시 시작해 적용: {}", release.version),
         Phase::Done => format!("설치함: {}", release.version),
         _ => format!("업데이트 있음: {}", release.version),
@@ -52,10 +52,15 @@ pub fn view(release: &Release, phase: &Phase, method: InstallMethod, dialog_open
         DialogView {
             title: "업데이트 있음".into(),
             rows,
-            status: bt_core::update::status_line(phase, method),
+            // 직접 바꾸지 못하는 이유는 알리는 단계에서 말한다
+            status: bt_core::update::status_line(phase, method).or_else(|| why.map(str::to_string)),
             buttons: bt_core::update::buttons(phase, method),
             link: "릴리스 노트 보기 ↗",
-            note: SIGN_NOTE,
+            note: if method == InstallMethod::Direct {
+                DIRECT_NOTE
+            } else {
+                ""
+            },
         }
     });
     View { pill, dialog }
@@ -409,28 +414,38 @@ mod tests {
             published_at: "2026-12-05T10:11:12Z".into(),
             html_url: "https://github.com/ai-workkit/kkaebi/releases/tag/v0.128.0".into(),
             size: Some(9_900_000),
+            url: None,
+            digest: None,
         }
     }
 
     #[test]
     fn 알약_글과_알림_창_내용() {
-        let v = view(&release(), &Phase::Offer, InstallMethod::Cask, false);
+        let v = view(&release(), &Phase::Offer, InstallMethod::Direct, None, false);
         assert_eq!(v.pill, "업데이트 있음: 0.128.0");
         assert!(v.dialog.is_none());
-        let d = view(&release(), &Phase::Offer, InstallMethod::Cask, true)
+        let d = view(&release(), &Phase::Offer, InstallMethod::Direct, None, true)
             .dialog
             .unwrap();
         assert_eq!(d.title, "업데이트 있음");
         assert_eq!(d.rows, ["판 0.128.0", "크기 9.9MB", "나온 날 2026년 12월 5일"]);
         assert_eq!(d.link, "릴리스 노트 보기 ↗");
-        assert!(d.note.contains("그래도 열기"));
+        assert!(d.note.contains("공증"));
+        let why = Some("쓸 수 없습니다");
+        let d = view(&release(), &Phase::Offer, InstallMethod::Manual, why, true)
+            .dialog
+            .unwrap();
+        assert_eq!(d.status.as_deref(), why);
+        assert_eq!(d.note, "");
         // 자산이 없으면 크기 줄을 뺀다
         let mut r = release();
         r.size = None;
-        let d = view(&r, &Phase::Offer, InstallMethod::Cask, true).dialog.unwrap();
+        let d = view(&r, &Phase::Offer, InstallMethod::Direct, None, true)
+            .dialog
+            .unwrap();
         assert_eq!(d.rows, ["판 0.128.0", "나온 날 2026년 12월 5일"]);
         assert_eq!(
-            view(&r, &Phase::Ready, InstallMethod::Cask, false).pill,
+            view(&r, &Phase::Ready, InstallMethod::Direct, None, false).pill,
             "다시 시작해 적용: 0.128.0"
         );
     }
@@ -452,7 +467,7 @@ mod tests {
 
     #[test]
     fn 알림_창은_창_안에_들고_단추는_오른쪽에서_왼쪽으로_겹치지_않는다() {
-        let d = view(&release(), &Phase::Offer, InstallMethod::Cask, true)
+        let d = view(&release(), &Phase::Offer, InstallMethod::Direct, None, true)
             .dialog
             .unwrap();
         for w in [1000u32, 700, 520] {
@@ -486,12 +501,12 @@ mod tests {
 
     #[test]
     fn 눌린_곳을_가른다() {
-        let v = view(&release(), &Phase::Offer, InstallMethod::Cask, false);
+        let v = view(&release(), &Phase::Offer, InstallMethod::Direct, None, false);
         let (pill, _) = pill_rect(800, CELL, 30, 0, &v.pill);
         let (cx, cy) = (pill.x as f64 + 3.0, pill.y as f64 + 3.0);
         assert_eq!(hit((800, 600), CELL, (30, 0), &v, (cx, cy)), Hit::Pill);
         assert_eq!(hit((800, 600), CELL, (30, 0), &v, (5.0, 500.0)), Hit::Outside);
-        let open = view(&release(), &Phase::Offer, InstallMethod::Cask, true);
+        let open = view(&release(), &Phase::Offer, InstallMethod::Direct, None, true);
         let l = dialog_layout(800, 600, CELL, open.dialog.as_ref().unwrap());
         for (i, b) in l.buttons.iter().enumerate() {
             assert_eq!(
@@ -523,6 +538,9 @@ mod tests {
         assert_ne!(hit((800, 600), CELL, (30, 0), &open, (cx, cy)), Hit::Pill);
         assert_eq!(hit((800, 600), CELL, (30, 0), &open, (1.0, 599.0)), Hit::Outside);
     }
+
+    /// 줄바꿈 시험에 쓰는 긴 한글 문장
+    const SIGN_NOTE: &str = "Apple 서명이 없어 설치 뒤 처음 열 때 '그래도 열기'가 다시 필요할 수 있습니다";
 
     #[test]
     fn 줄바꿈은_칸_수를_넘지_않는다() {
