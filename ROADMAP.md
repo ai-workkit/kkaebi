@@ -3062,6 +3062,22 @@ macOS에서 쓰다가 제보받은 결함 둘을 고친 판입니다.
 | 0.141 | [#1225](https://github.com/ai-workkit/kkaebi/issues/1225) | 한글 조합 중 특수문자가 사라짐 | [#1228](https://github.com/ai-workkit/kkaebi/pull/1228) |
 | 0.141 | [#1226](https://github.com/ai-workkit/kkaebi/issues/1226) | 투명 창의 바탕색이 오감 | [#1227](https://github.com/ai-workkit/kkaebi/pull/1227) |
 
+## 0.142.0 (2026-12-31)
+
+업데이트 단추 한 번으로 새 판을 설치할 수 있게 한 판입니다.
+
+- 판의 내용
+  - macOS: "업데이트하고 다시 시작"을 누르면 릴리스 DMG를 받아 서명·공증·판을 확인하고 앱을 바꾼 뒤 다시 시작합니다(#1231, [ADR-127](docs/decisions.md)).
+  - 끝낼 때 교체하며 돌리는 명령의 상한을 15초로 줄이고, 상한에서 SIGINT를 먼저 보냅니다(#1234).
+- 확인한 것: 판을 낮춘 시험 빌드가 실제 0.141.1 DMG를 받아 교체하는 것(각 한 번).
+- 확인하지 못한 것: 마우스로 알약과 단추를 누르는 것, `/Applications`의 앱을 바꿀 때 "앱 관리" 권한 창이 뜨는지.
+- 남은 것: 업데이트 준비 폴더의 앱 사본이 LaunchServices에 등록되어 남음([#1233](https://github.com/ai-workkit/kkaebi/issues/1233)).
+
+| 마일스톤 | 이슈 | 내용 | PR |
+|---|---|---|---|
+| 0.142 | [#1231](https://github.com/ai-workkit/kkaebi/issues/1231) | 업데이트 단추로 설치하고 다시 시작 | [#1232](https://github.com/ai-workkit/kkaebi/pull/1232) |
+| 0.142 | [#1234](https://github.com/ai-workkit/kkaebi/issues/1234) | 앱 안 업데이트의 후속 | [#1235](https://github.com/ai-workkit/kkaebi/pull/1235) |
+
 ## 다음
 
 - 0.91~0.97에서 '범수 님이 확인할 것'의 대부분을 주 세션이 확인했습니다.
