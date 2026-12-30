@@ -145,7 +145,16 @@ pub enum UserEvent {
     /// 새 판 확인이 끝났다(수동 확인인가, 새 판과 설치 방법)
     UpdateChecked {
         manual: bool,
-        result: Result<Option<(bt_core::update::Release, bt_core::update::InstallMethod)>, String>,
+        result: Result<Option<crate::update::Found>, String>,
+    },
+    /// 받은 앱을 확인하기 시작했다(#1231)
+    UpdateVerifying {
+        version: String,
+    },
+    /// 새 앱을 받아 확인하기가 끝났다(그 판, 결과)
+    UpdatePrepared {
+        version: String,
+        result: crate::self_update::Delivery,
     },
     /// brew 설치가 끝났다(그 판, 결과)
     UpdateInstalled {
@@ -1426,6 +1435,10 @@ pub struct App {
     quit_deadline: Option<Instant>,
     /// 알릴 새 판과 알림 창의 단계(#1082)
     update_offer: Option<crate::update::Offer>,
+    /// 받아 확인해 둔 새 앱. 끝낼 때 지금 묶음과 맞바꾼다(#1231)
+    update_prepared: Option<crate::self_update::Prepared>,
+    /// 눌러서 받기 시작했다: 준비되면 다시 시작한다
+    update_restart_when_ready: bool,
     /// 새 판 확인이 돌고 있다
     update_checking: bool,
     /// 켠 뒤 확인 주기를 시작했다
@@ -1535,6 +1548,8 @@ impl App {
             redo: UndoStack::default(),
             quit_deadline: None,
             update_offer: None,
+            update_prepared: None,
+            update_restart_when_ready: false,
             update_checking: false,
             update_started: false,
             relaunch_app: None,
@@ -9415,6 +9430,8 @@ impl ApplicationHandler<UserEvent> for App {
                 crate::scrollback_store::remove_all(&crate::scrollback_store::dir_for(&p));
             }
         }
+        // 창 상태를 적은 뒤에 앱 묶음을 바꾼다(#1231)
+        self.update_apply_on_exit();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
@@ -9453,6 +9470,16 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::UpdateTick => self.on_update_tick(),
             UserEvent::UpdateChecked { manual, result } => self.on_update_checked(manual, result),
             UserEvent::UpdateInstalled { version, result } => self.on_update_installed(version, result),
+            UserEvent::UpdateVerifying { version } => self.on_update_verifying(version),
+            UserEvent::UpdatePrepared { version, result } => {
+                // 다시 시작 확인 막대는 보고 있는 창에 띄운다
+                if let Some(w) = self.last_focused {
+                    self.switch_to(w);
+                }
+                if let Some(result) = result.take() {
+                    self.on_update_prepared(version, result, event_loop)
+                }
+            }
             #[cfg(target_os = "macos")]
             UserEvent::Reopen => {
                 // 기존 창이 있거나 앞서 받은 요청이 창을 열었으면 또 만들지 않는다.

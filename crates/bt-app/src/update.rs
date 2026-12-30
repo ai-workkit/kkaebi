@@ -1,6 +1,6 @@
-//! 새 판 알림의 입출력(#1082): 상태 파일, 응답 받기(curl), Homebrew 실행, 다시 시작 도우미.
-//! 무엇을 할지 정하는 순수한 부분은 `bt_core::update`에 있다. 밖으로 나가는 요청은 GitHub 릴리스 응답 하나뿐이고
-//! (사용자·호스트 이름을 싣지 않는다), 설치는 Homebrew가 한다. Quarantine·Gatekeeper는 건드리지 않는다
+//! 새 판 알림의 입출력(#1082): 상태 파일, 응답 받기(curl), Homebrew 실행(formula), 다시 시작 도우미.
+//! 무엇을 할지 정하는 순수한 부분은 `bt_core::update`에, macOS 앱 묶음을 바꾸는 일은 `crate::self_update`에 있다.
+//! 확인이 밖으로 보내는 요청은 GitHub 릴리스 응답 하나다(사용자·호스트 이름을 싣지 않는다). Quarantine·Gatekeeper는 건드리지 않는다
 
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use bt_core::update::{InstallMethod, Release, UpdateState};
 pub const ENV_FEED: &str = "KKAEBI_UPDATE_FEED";
 /// brew 경로를 바꿔 끼우는 환경 변수. 시험에서 가짜 brew를 쓴다
 pub const ENV_BREW: &str = "KKAEBI_BREW";
-/// 설치 방법을 정해 주는 환경 변수(`cask`·`formula`·`manual`). 실창 확인용: 앱 묶음 밖에서도 설치 길을 거치게 한다
+/// 설치 방법을 정해 주는 환경 변수(`formula`·`manual`). 실창 확인용. 직접 교체는 정해 줄 수 없다(앱 묶음에서만)
 pub const ENV_METHOD: &str = "KKAEBI_UPDATE_METHOD";
 
 /// 알릴 새 판과 알림 창의 단계(앱이 하나만 든다)
@@ -19,6 +19,7 @@ pub struct Offer {
     pub release: Release,
     pub method: InstallMethod,
     pub phase: bt_core::update::Phase,
+    pub why: Option<&'static str>,
 }
 
 /// 상태 파일 자리(창 상태 파일 옆)
@@ -65,7 +66,6 @@ pub fn find_brew(env: Option<&str>, exists: impl Fn(&Path) -> bool) -> Option<Pa
 
 pub fn method_from_env(v: Option<&str>) -> Option<InstallMethod> {
     match v? {
-        "cask" => Some(InstallMethod::Cask),
         "formula" => Some(InstallMethod::Formula),
         "manual" => Some(InstallMethod::Manual),
         _ => None,
@@ -117,7 +117,16 @@ pub fn fetch_feed(source: Option<&str>, version: &str) -> Result<String, String>
     String::from_utf8(bytes).map_err(|_| "응답이 글이 아닙니다".into())
 }
 
-/// 새 판을 확인한다(막힐 수 있다: 스레드에서 부른다). 새 판이 있으면 그 판과 설치 방법
+/// 확인이 찾은 새 판과 설치 방법
+#[derive(Debug, Clone, PartialEq)]
+pub struct Found {
+    pub release: Release,
+    pub method: InstallMethod,
+    /// 직접 바꾸지 못해 `Manual`이면 그 이유
+    pub why: Option<&'static str>,
+}
+
+/// 새 판을 확인한다(막힐 수 있다: 스레드에서 부른다)
 pub fn check(
     source: Option<&str>,
     current: &str,
@@ -126,25 +135,20 @@ pub fn check(
     brew: Option<&Path>,
     forced: Option<InstallMethod>,
     exe: &Path,
-) -> Result<Option<(Release, InstallMethod)>, String> {
+) -> Result<Option<Found>, String> {
     let text = fetch_feed(source, current)?;
     let feed = bt_core::update::parse_feed(&text)?;
     let Some(release) = bt_core::update::pick_update(feed, current, skipped, manual) else {
         return Ok(None);
     };
-    let method = match (forced, brew) {
-        (Some(InstallMethod::Manual), _) | (Some(_), None) => InstallMethod::Manual,
-        (Some(m), Some(_)) => m,
+    let (method, why) = match (forced, brew) {
+        (Some(InstallMethod::Formula), Some(_)) => (InstallMethod::Formula, None),
+        (Some(_), _) => (InstallMethod::Manual, None),
         (None, brew) => {
-            // brew를 물어보는 데 시간이 드니 앱 묶음 자리에서 도는 때만 묻는다
-            let in_app = exe.starts_with("/Applications/Kkaebi.app/Contents/MacOS");
-            let cask_listed = in_app
-                && brew
-                    .is_some_and(|b| run_argv(&bt_core::update::cask_probe_argv(b)).is_ok_and(|o| o.status.success()));
-            bt_core::update::install_method(exe, brew, cask_listed)
+            bt_core::update::install_method(exe, brew, cfg!(target_os = "macos"), crate::self_update::writable)
         }
     };
-    Ok(Some((release, method)))
+    Ok(Some(Found { release, method, why }))
 }
 
 /// 한 줄로 줄인 이유(제어 문자를 지우고 길이를 자른다). 마지막 줄을 쓰되, 글자가 하나도 없는 줄(`000` 같은
@@ -315,7 +319,7 @@ mod tests {
 
     #[test]
     fn 설치_방법_환경_변수() {
-        assert_eq!(method_from_env(Some("cask")), Some(InstallMethod::Cask));
+        assert_eq!(method_from_env(Some("cask")), None);
         assert_eq!(method_from_env(Some("formula")), Some(InstallMethod::Formula));
         assert_eq!(method_from_env(Some("manual")), Some(InstallMethod::Manual));
         assert_eq!(method_from_env(Some("모름")), None);
@@ -332,9 +336,9 @@ mod tests {
         let found = check(Some(src), "0.127.2", None, false, None, None, exe)
             .unwrap()
             .unwrap();
-        assert_eq!(found.0.version, "0.128.0");
-        assert_eq!(found.0.size, Some(9_900_000));
-        assert_eq!(found.1, InstallMethod::Manual, "brew가 없으면 직접 설치");
+        assert_eq!(found.release.version, "0.128.0");
+        assert_eq!(found.release.size, Some(9_900_000));
+        assert_eq!(found.method, InstallMethod::Manual, "앱 묶음 밖은 다운로드 페이지");
         // 같은 판·더 높은 판이면 새 판이 아니다
         assert_eq!(check(Some(src), "0.128.0", None, false, None, None, exe), Ok(None));
         assert_eq!(check(Some(src), "0.200.0", None, true, None, None, exe), Ok(None));
@@ -350,11 +354,27 @@ mod tests {
         );
         // 정해 준 설치 방법이 이긴다
         let brew = Some(Path::new("/x/brew"));
-        let forced = check(Some(src), "0.127.2", None, true, brew, Some(InstallMethod::Cask), exe);
-        assert_eq!(forced.unwrap().unwrap().1, InstallMethod::Cask);
-        // 정해 줘도 brew가 없으면 직접 설치
-        let no_brew = check(Some(src), "0.127.2", None, true, None, Some(InstallMethod::Cask), exe);
-        assert_eq!(no_brew.unwrap().unwrap().1, InstallMethod::Manual);
+        let forced = check(
+            Some(src),
+            "0.127.2",
+            None,
+            true,
+            brew,
+            Some(InstallMethod::Formula),
+            exe,
+        );
+        assert_eq!(forced.unwrap().unwrap().method, InstallMethod::Formula);
+        // 정해 줘도 brew가 없으면 다운로드 페이지
+        let no_brew = check(
+            Some(src),
+            "0.127.2",
+            None,
+            true,
+            None,
+            Some(InstallMethod::Formula),
+            exe,
+        );
+        assert_eq!(no_brew.unwrap().unwrap().method, InstallMethod::Manual);
         // 없는 파일·망가진 파일은 이유와 함께 오류
         assert!(check(Some("/없는/파일.json"), "0.127.2", None, true, None, None, exe).is_err());
         std::fs::write(&f, "{").unwrap();
@@ -365,12 +385,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// #1231: brew가 믿지 않는 tap이라며 거절해도 앱 묶음에서 돌면 다운로드 페이지로 보내지 않는다
     #[test]
-    fn 가짜_brew로_cask_설치는_update_다음_upgrade_cask를_부른다() {
-        let d = tmpdir("cask");
-        let brew = fake_brew(&d, "절대없는말");
-        run_install(InstallMethod::Cask, &brew).unwrap();
-        assert_eq!(calls(&d), ["update --quiet", "upgrade --cask kkaebi"]);
+    #[cfg(target_os = "macos")]
+    fn brew가_거절해도_앱_묶음에서는_직접_설치한다() {
+        let d = tmpdir("untrusted");
+        let macos = d.join("Kkaebi.app/Contents/MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("kkaebi");
+        std::fs::write(&exe, "").unwrap();
+        let brew = fake_brew(&d, "list");
+        let f = d.join("feed.json");
+        std::fs::write(&f, FEED).unwrap();
+        let found = check(f.to_str(), "0.127.2", None, true, Some(&brew), None, &exe)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.method, InstallMethod::Direct, "다운로드 페이지가 열리면 안 된다");
+        assert!(calls(&d).is_empty(), "이 길은 brew를 부르지 않는다");
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -387,16 +418,16 @@ mod tests {
     fn 앞_명령이_실패하면_뒤는_돌리지_않고_이유_한_줄을_돌려준다() {
         let d = tmpdir("fail");
         let brew = fake_brew(&d, "update");
-        let err = run_install(InstallMethod::Cask, &brew).unwrap_err();
+        let err = run_install(InstallMethod::Formula, &brew).unwrap_err();
         assert!(err.contains("가짜 실패"), "{err}");
         assert_eq!(calls(&d), ["update --quiet"], "upgrade는 돌리지 않는다");
-        // 직접 설치는 brew를 부르지 않는다
+        // 다운로드 페이지 길은 brew를 부르지 않는다
         let d2 = tmpdir("manual");
         let brew2 = fake_brew(&d2, "절대없는말");
         assert!(run_install(InstallMethod::Manual, &brew2).is_err());
         assert!(calls(&d2).is_empty());
         // brew를 못 띄우면 이유
-        assert!(run_install(InstallMethod::Cask, Path::new("/없는/brew")).is_err());
+        assert!(run_install(InstallMethod::Formula, Path::new("/없는/brew")).is_err());
         let _ = std::fs::remove_dir_all(&d);
         let _ = std::fs::remove_dir_all(&d2);
     }

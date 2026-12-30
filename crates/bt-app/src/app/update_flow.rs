@@ -1,13 +1,21 @@
 //! 새 판 알림의 앱 쪽 흐름(#1082): 확인 때, 알약·알림 창의 열기·키·눌림, 설치, 다시 시작.
-//! 무엇을 할지는 `bt_core::update`(순수), 입출력은 `crate::update`, 모양은 `crate::update_ui`가 맡는다
+//! 무엇을 할지는 `bt_core::update`(순수), 입출력은 `crate::update`와 `crate::self_update`(#1231),
+//! 모양은 `crate::update_ui`가 맡는다
 
 use super::*;
+use crate::self_update;
 use crate::update as upd;
 use crate::update_ui;
 use bt_core::update::{self as core_upd, DialogAction, DialogKey, InstallMethod, Phase};
 
 /// 켠 지 이만큼 뒤에 처음 확인한다
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(10);
+/// 바꿔 넣을 새 앱의 지금 판
+const CURRENT: &str = env!("CARGO_PKG_VERSION");
+/// 업데이트 상태 파일들이 있는 폴더
+fn update_dir() -> Option<std::path::PathBuf> {
+    upd::state_file().and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+}
 /// 그 뒤로 이 간격으로 "확인할 때인가"를 본다(하루에 한 번만 실제로 확인한다)
 const TICK_EVERY: Duration = Duration::from_secs(3600);
 
@@ -24,6 +32,13 @@ impl App {
             if let Err(e) = upd::save_state(&path, &st) {
                 log::debug!("업데이트 상태를 쓰지 못했습니다: {e}");
             }
+        }
+        if let Some(dir) = update_dir() {
+            if let Some(why) = self_update::take_error(&dir) {
+                self.toast(format!("업데이트를 적용하지 못했습니다: {why}"));
+            }
+            // 바꾸고 남은 옛 묶음과 도중에 끊긴 준비 폴더
+            std::thread::spawn(move || self_update::cleanup(&self_update::Tools::system(), &dir));
         }
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
@@ -119,11 +134,7 @@ impl App {
         });
     }
 
-    pub(super) fn on_update_checked(
-        &mut self,
-        manual: bool,
-        result: Result<Option<(bt_core::update::Release, InstallMethod)>, String>,
-    ) {
+    pub(super) fn on_update_checked(&mut self, manual: bool, result: Result<Option<upd::Found>, String>) {
         self.update_checking = false;
         match result {
             Err(e) => {
@@ -137,24 +148,27 @@ impl App {
                     self.toast(format!("최신 판입니다({})", env!("CARGO_PKG_VERSION")));
                 }
             }
-            Ok(Some((release, method))) => {
-                let same = self
-                    .update_offer
-                    .as_ref()
-                    .is_some_and(|o| o.release.version == release.version);
-                if !same {
+            Ok(Some(upd::Found { release, method, why })) => {
+                // 받는 중이거나 받아 둔 판이 있으면 그 판을 둔다(더 새 판은 다음 실행에서)
+                let keep = self.update_offer.as_ref().is_some_and(|o| {
+                    o.release.version == release.version
+                        || matches!(o.phase, Phase::Installing | Phase::Verifying | Phase::Ready)
+                });
+                if !keep {
                     self.update_offer = Some(upd::Offer {
                         release,
                         method,
                         phase: Phase::Offer,
+                        why,
                     });
                 }
                 if manual {
                     self.w.update_dialog = true;
                 } else if self.config.auto_update == bt_core::config::AutoUpdate::Download
-                    && method == InstallMethod::Cask
+                    && method == InstallMethod::Direct
                 {
-                    self.update_install();
+                    // 미리 받아 확인까지만. 알림 창을 열어 누른 것이 아니니 스스로 다시 시작하지 않는다
+                    self.update_install(false);
                 }
                 self.request_redraw_all();
             }
@@ -169,7 +183,13 @@ impl App {
     /// 이번 프레임에 그릴 알약·알림 창
     pub(super) fn update_view(&self) -> Option<update_ui::View> {
         let o = self.update_offer.as_ref()?;
-        Some(update_ui::view(&o.release, &o.phase, o.method, self.w.update_dialog))
+        Some(update_ui::view(
+            &o.release,
+            &o.phase,
+            o.method,
+            o.why,
+            self.w.update_dialog,
+        ))
     }
 
     /// 알약을 놓을 자리: 탭 줄 아래 오른쪽 위. 보안 자물쇠가 있으면 그 왼쪽
@@ -262,12 +282,16 @@ impl App {
     }
 
     fn update_action(&mut self, action: DialogAction, event_loop: &ActiveEventLoop) {
+        // 받는 중에 "나중에"를 누르면 준비가 끝나도 스스로 다시 시작하지 않는다
+        if action == DialogAction::Later {
+            self.update_restart_when_ready = false;
+        }
         let Some(offer) = self.update_offer.clone() else { return };
         match action {
-            DialogAction::Install => self.update_install(),
+            DialogAction::Install => self.update_install(true),
             DialogAction::Relaunch => {
                 self.w.update_dialog = false;
-                self.relaunch_app = Some(Self::relaunch_app_path());
+                self.relaunch_app = self.update_prepared.as_ref().map(|p| p.target.clone());
                 // 돌고 있는 프로그램이 있으면 끝내기 확인을 지난다. 거절하면 `denied`가 표시를 지운다
                 self.request(Pending::Quit, event_loop);
             }
@@ -293,27 +317,59 @@ impl App {
         self.request_redraw_all();
     }
 
-    /// 설치를 시작한다(brew를 백그라운드에서). 직접 설치면 다운로드 페이지를 연다
-    fn update_install(&mut self) {
+    /// 설치를 시작한다(백그라운드). `restart`면 준비되는 대로 다시 시작한다. 다운로드 페이지 길이면 페이지를 연다
+    fn update_install(&mut self, restart: bool) {
         let Some(o) = self.update_offer.as_mut() else { return };
+        // 이미 하는 중이면 두 번 시작하지 않는다
         if !matches!(o.phase, Phase::Offer | Phase::Failed(_)) {
             return;
         }
-        if o.method == InstallMethod::Manual {
-            upd::open_url(&core_upd::notes_url(&o.release));
-            return;
+        match o.method {
+            InstallMethod::Manual => upd::open_url(&core_upd::notes_url(&o.release)),
+            InstallMethod::Formula => {
+                let Some(brew) = upd::find_brew(std::env::var(upd::ENV_BREW).ok().as_deref(), |p| p.is_file()) else {
+                    o.phase = Phase::Failed("Homebrew(brew)를 찾지 못했습니다".into());
+                    return;
+                };
+                o.phase = Phase::Installing;
+                let (method, version) = (o.method, o.release.version.clone());
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let result = upd::run_install(method, &brew);
+                    let _ = proxy.send_event(UserEvent::UpdateInstalled { version, result });
+                });
+            }
+            InstallMethod::Direct => {
+                let target = std::env::current_exe()
+                    .and_then(std::fs::canonicalize)
+                    .ok()
+                    .and_then(|e| core_upd::bundle_of_exe(&e).map(std::path::Path::to_path_buf));
+                let (Some(target), Some(dir)) = (target, update_dir()) else {
+                    o.phase = Phase::Failed("앱이나 상태 폴더의 자리를 알 수 없습니다".into());
+                    return;
+                };
+                o.phase = Phase::Installing;
+                self.update_restart_when_ready = restart;
+                let release = o.release.clone();
+                let proxy = self.proxy.clone();
+                std::thread::spawn(move || {
+                    let version = release.version.clone();
+                    let progress = |stage| {
+                        if stage == self_update::Stage::Verifying {
+                            let _ = proxy.send_event(UserEvent::UpdateVerifying {
+                                version: version.clone(),
+                            });
+                        }
+                    };
+                    let tools = self_update::Tools::system();
+                    let result = self_update::prepare(&tools, &release, CURRENT, &target, &dir, &progress);
+                    let _ = proxy.send_event(UserEvent::UpdatePrepared {
+                        version: release.version,
+                        result: self_update::Delivery::new(result),
+                    });
+                });
+            }
         }
-        let Some(brew) = upd::find_brew(std::env::var(upd::ENV_BREW).ok().as_deref(), |p| p.is_file()) else {
-            o.phase = Phase::Failed("Homebrew(brew)를 찾지 못했습니다".into());
-            return;
-        };
-        o.phase = Phase::Installing;
-        let (method, version) = (o.method, o.release.version.clone());
-        let proxy = self.proxy.clone();
-        std::thread::spawn(move || {
-            let result = upd::run_install(method, &brew);
-            let _ = proxy.send_event(UserEvent::UpdateInstalled { version, result });
-        });
     }
 
     pub(super) fn on_update_installed(&mut self, version: String, result: Result<(), String>) {
@@ -321,7 +377,6 @@ impl App {
             return;
         };
         o.phase = match result {
-            Ok(()) if o.method == InstallMethod::Cask => Phase::Ready,
             Ok(()) => Phase::Done,
             Err(why) => {
                 log::warn!("업데이트 설치 실패: {why}");
@@ -331,13 +386,51 @@ impl App {
         self.request_redraw_all();
     }
 
-    /// 다시 시작할 앱: 앱 묶음 안에서 돌면 그 묶음, 아니면 `/Applications/Kkaebi.app`
-    fn relaunch_app_path() -> std::path::PathBuf {
-        #[cfg(target_os = "macos")]
-        if let Some(b) = Self::own_bundle() {
-            return b;
+    pub(super) fn on_update_verifying(&mut self, version: String) {
+        if let Some(o) = self.update_offer.as_mut().filter(|o| o.release.version == version) {
+            o.phase = Phase::Verifying;
+            self.request_redraw_all();
         }
-        std::path::PathBuf::from("/Applications/Kkaebi.app")
+    }
+
+    /// 받아 확인하기가 끝났다. 눌러서 시작한 것이면 끝내기 확인(돌고 있는 프로그램)을 지나 바로 다시 시작한다
+    pub(super) fn on_update_prepared(
+        &mut self,
+        version: String,
+        result: Result<self_update::Prepared, self_update::Error>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let restart = std::mem::take(&mut self.update_restart_when_ready);
+        let Some(o) = self.update_offer.as_mut().filter(|o| o.release.version == version) else {
+            if let Ok(p) = result {
+                self_update::discard(&self_update::Tools::system(), p);
+            }
+            return;
+        };
+        match result {
+            Ok(prepared) => {
+                o.phase = Phase::Ready;
+                self.update_prepared = Some(prepared);
+                // 다른 확인 막대가 떠 있으면 덮지 않는다(알약이 "다시 시작해 적용"으로 남는다)
+                if restart && self.w.confirm.is_none() {
+                    self.update_action(DialogAction::Relaunch, event_loop);
+                }
+            }
+            // 눌러서 시작한 것이 아니면 다른 깨비가 하는 동안은 조용히 알림으로 둔다
+            Err(self_update::Error::Busy) if !restart => o.phase = Phase::Offer,
+            Err(e) => {
+                log::warn!("업데이트 준비 실패: {}", e.message());
+                o.phase = Phase::Failed(e.message());
+            }
+        }
+        self.request_redraw_all();
+    }
+
+    /// 끝낼 때: 받아 확인해 둔 새 앱이 있으면 지금 묶음과 맞바꾼다. 실패하면 전 앱이 남고 다음 실행이 이유를 말한다
+    pub(super) fn update_apply_on_exit(&mut self) {
+        if let (Some(p), Some(dir)) = (self.update_prepared.take(), update_dir()) {
+            let _ = self_update::apply(&self_update::Tools::system(), p, CURRENT, &dir);
+        }
     }
 
     /// 끝낼 때: 다시 시작하기로 했으면 이 프로세스가 끝난 뒤 앱을 여는 도우미를 띄운다

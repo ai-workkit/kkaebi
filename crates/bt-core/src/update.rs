@@ -1,5 +1,5 @@
 //! 새 판 알림과 설치의 순수한 부분(#1082): 판 비교, 응답 해석, 확인 주기, 설치 방법 판단, 설치·다시 시작 명령의 인자,
-//! 알림 창의 단추와 키. 파일·네트워크·프로세스는 만지지 않는다(그건 bt-app의 `update`가 한다)
+//! 직접 교체(#1231)의 판정, 알림 창의 단추와 키. 파일·네트워크·프로세스는 만지지 않는다(그건 bt-app의 `update`가 한다)
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -15,6 +15,18 @@ pub const FEED_MAX_BYTES: usize = 1024 * 1024;
 /// 상태 파일의 크기 상한
 const STATE_MAX_BYTES: usize = 16 * 1024;
 const RELEASES_BASE: &str = "https://github.com/ai-workkit/kkaebi/releases/";
+/// 직접 교체가 받는 DMG는 이 주소 아래의 것만
+const DOWNLOAD_BASE: &str = "https://github.com/ai-workkit/kkaebi/releases/download/";
+/// 받을 DMG의 크기 상한(지금 판은 10MB 안팎)
+pub const DMG_MAX_BYTES: u64 = 200 * 1024 * 1024;
+/// DMG를 받는 시간 상한(초)
+const DMG_MAX_SECS: u64 = 600;
+/// 우리 앱의 묶음 식별자
+pub const BUNDLE_ID: &str = "com.dj258255.kkaebi";
+/// 배포본에 서명하는 Apple 팀
+pub const TEAM_ID: &str = "KR8RWBD6SY";
+/// 준비 폴더 이름의 앞부분. 이 이름이 아닌 폴더는 지우지 않는다
+pub const STAGING_PREFIX: &str = ".kkaebi-update-";
 
 /// 유의적 버전. 프리릴리스(`-rc.1`)는 같은 숫자의 정식보다 낮다
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +125,10 @@ pub struct Release {
     pub html_url: String,
     /// `Kkaebi-<판>.dmg`의 바이트 수
     pub size: Option<u64>,
+    /// 그 DMG의 `browser_download_url`
+    pub url: Option<String>,
+    /// 그 DMG의 `digest`(`sha256:…`)
+    pub digest: Option<String>,
 }
 
 /// 응답 JSON 해석. 초안·프리릴리스면 `Ok(None)`(없는 것으로 본다)
@@ -133,21 +149,26 @@ pub fn parse_feed(json: &str) -> Result<Option<Release>, String> {
     }
     let version = tag.trim().trim_start_matches('v').to_string();
     let dmg = format!("Kkaebi-{version}.dmg");
-    let size = v
-        .get("assets")
-        .and_then(|a| a.as_array())
-        .and_then(|a| {
-            a.iter()
-                .find(|x| x.get("name").and_then(|n| n.as_str()) == Some(dmg.as_str()))
-        })
-        .and_then(|x| x.get("size"))
-        .and_then(|s| s.as_u64());
+    let asset = v.get("assets").and_then(|a| a.as_array()).and_then(|a| {
+        a.iter()
+            .find(|x| x.get("name").and_then(|n| n.as_str()) == Some(dmg.as_str()))
+    });
+    let size = asset.and_then(|x| x.get("size")).and_then(|s| s.as_u64());
+    let field = |k: &str| {
+        asset
+            .and_then(|x| x.get(k))
+            .and_then(|s| s.as_str())
+            .map(str::to_string)
+    };
+    let (url, digest) = (field("browser_download_url"), field("digest"));
     let text = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
     Ok(Some(Release {
         version,
         published_at: text("published_at"),
         html_url: text("html_url"),
         size,
+        url,
+        digest,
     }))
 }
 
@@ -210,33 +231,173 @@ pub fn should_ask(auto: AutoUpdate, state: &UpdateState) -> bool {
 /// 설치 방법
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallMethod {
-    /// Homebrew cask(`/Applications/Kkaebi.app`)
-    Cask,
+    /// macOS 앱 묶음: 깨비가 DMG를 받아 확인하고 묶음을 바꾼다(#1231). brew를 부르지 않는다
+    Direct,
     /// Homebrew formula(소스 빌드, Cellar 아래 실행 파일)
     Formula,
     /// 그 밖: 다운로드 페이지를 연다
     Manual,
 }
 
-/// 설치 방법 판단. `exe`는 실행 파일의 실제 경로, `brew`는 찾은 brew, `cask_listed`는 `brew list --cask --versions kkaebi`가 성공했는가
-pub fn install_method(exe: &Path, brew: Option<&Path>, cask_listed: bool) -> InstallMethod {
-    if brew.is_none() {
-        return InstallMethod::Manual;
-    }
-    if exe.starts_with("/Applications/Kkaebi.app/Contents/MacOS") && cask_listed {
-        return InstallMethod::Cask;
-    }
+/// 실행 파일이 `<이름>.app/Contents/MacOS/<실행 파일>`이면 그 묶음
+pub fn bundle_of_exe(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && app.extension().is_some_and(|e| e == "app"))
+    .then_some(app)
+}
+
+/// 앱 묶음 자리인데 직접 교체를 하지 못할 때의 이유
+pub const WHY_TRANSLOCATED: &str = "macOS가 앱을 임시 자리에서 실행하고 있어(App Translocation) 바꿀 수 없습니다. Applications 폴더로 옮긴 뒤 다시 여세요";
+pub const WHY_NOT_WRITABLE: &str = "앱이 든 폴더에 쓸 수 없어 바꿀 수 없습니다";
+
+/// 설치 방법 판단. `exe`는 실행 파일의 실제 경로, `brew`는 찾은 brew, `macos`는 macOS인가,
+/// `writable`은 그 폴더에 쓸 수 있는가. 둘째 값은 `Manual`인 이유(말할 것이 있을 때)
+pub fn install_method(
+    exe: &Path,
+    brew: Option<&Path>,
+    macos: bool,
+    writable: impl Fn(&Path) -> bool,
+) -> (InstallMethod, Option<&'static str>) {
     if exe.starts_with("/opt/homebrew/Cellar/kkaebi") || exe.starts_with("/usr/local/Cellar/kkaebi") {
-        return InstallMethod::Formula;
+        let method = if brew.is_some() {
+            InstallMethod::Formula
+        } else {
+            InstallMethod::Manual
+        };
+        return (method, None);
     }
-    InstallMethod::Manual
+    let Some(app) = bundle_of_exe(exe).filter(|_| macos) else {
+        return (InstallMethod::Manual, None);
+    };
+    if app.components().any(|c| c.as_os_str() == "AppTranslocation") {
+        return (InstallMethod::Manual, Some(WHY_TRANSLOCATED));
+    }
+    // 묶음을 옮기려면 묶음 자신(`..`이 바뀐다)과 그 부모 폴더에 쓸 수 있어야 한다
+    if !app.parent().is_some_and(&writable) || !writable(app) {
+        return (InstallMethod::Manual, Some(WHY_NOT_WRITABLE));
+    }
+    (InstallMethod::Direct, None)
+}
+
+/// 직접 교체가 받을 것
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Download {
+    pub url: String,
+    pub size: u64,
+    /// 소문자 16진수 64자
+    pub sha256: String,
+}
+
+/// 응답에서 받을 것을 정한다. 주소가 우리 릴리스가 아니거나 크기·digest가 없으면 설치하지 않는다
+pub fn download_plan(r: &Release) -> Result<Download, String> {
+    let name = format!("/Kkaebi-{}.dmg", r.version);
+    let url = r.url.as_deref().ok_or("릴리스에 DMG가 없습니다")?;
+    let ours = url.strip_prefix(DOWNLOAD_BASE).is_some_and(|rest| {
+        !rest.contains("..")
+            && !rest
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '%' | '?' | '#' | '\\'))
+    });
+    if !ours || !url.ends_with(&name) {
+        return Err("DMG 주소가 이 저장소의 릴리스가 아닙니다".into());
+    }
+    let size = r.size.ok_or("릴리스에 DMG 크기가 없습니다")?;
+    if size == 0 || size > DMG_MAX_BYTES {
+        return Err("DMG 크기가 범위를 벗어납니다".into());
+    }
+    let sha256 = r
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or("릴리스에 DMG의 sha256이 없어 설치하지 않습니다")?
+        .to_ascii_lowercase();
+    Ok(Download {
+        url: url.to_string(),
+        size,
+        sha256,
+    })
+}
+
+/// DMG를 받는 curl 명령. https만(리다이렉트 포함), 크기·시간 상한. `-q`는 `~/.curlrc`를 읽지 않는다(맨 앞이어야 함)
+pub fn download_curl_argv(plan: &Download, version: &str, out: &Path) -> Vec<String> {
+    let mut v = argv(&[
+        "-q",
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-redirs",
+        "5",
+        "--connect-timeout",
+        "15",
+    ]);
+    v.extend([
+        "--max-time".into(),
+        DMG_MAX_SECS.to_string(),
+        "--max-filesize".into(),
+        plan.size.to_string(),
+        "-A".into(),
+        format!("Kkaebi/{version}"),
+        "-o".into(),
+        out.to_string_lossy().into_owned(),
+        plan.url.clone(),
+    ]);
+    v
+}
+
+/// 받은 파일이 응답과 같은가. `sha256`은 `shasum -a 256`의 출력
+pub fn check_download(plan: &Download, size: u64, shasum: &str) -> Result<(), String> {
+    if size != plan.size {
+        return Err("받은 파일의 크기가 릴리스와 다릅니다".into());
+    }
+    let got = shasum.split_whitespace().next().unwrap_or("");
+    if !got.eq_ignore_ascii_case(&plan.sha256) {
+        return Err("받은 파일의 sha256이 릴리스와 다릅니다".into());
+    }
+    Ok(())
+}
+
+/// `codesign -R`에 넣는 요구: Apple이 낸 Developer ID 인증서로, 우리 팀이, 우리 식별자에 한 서명
+pub fn code_requirement() -> String {
+    format!(
+        "=anchor apple generic and identifier \"{BUNDLE_ID}\" \
+         and certificate 1[field.1.2.840.113635.100.6.2.6] exists \
+         and certificate leaf[field.1.2.840.113635.100.6.1.13] exists \
+         and certificate leaf[subject.OU] = \"{TEAM_ID}\""
+    )
+}
+
+/// `spctl -a -t exec -vv`가 공증된 Developer ID로 받아들였는가. Gatekeeper를 끈 컴퓨터에서는 무엇이든
+/// 성공하므로 종료 코드만 보지 않고 출처 줄을 본다
+pub fn notarized(success: bool, output: &str) -> bool {
+    success && output.lines().any(|l| l.trim() == "source=Notarized Developer ID")
+}
+
+/// 준비한 사본의 `Info.plist`: 우리 앱이고, 알린 판이며, 지금 판보다 높다
+pub fn check_staged(id: &str, version: &str, expected: &str, current: &str) -> Result<(), String> {
+    if id != BUNDLE_ID {
+        return Err("받은 앱의 식별자가 다릅니다".into());
+    }
+    if Version::parse(version).is_none() || Version::parse(version) != Version::parse(expected) {
+        return Err("받은 앱의 판이 알린 판과 다릅니다".into());
+    }
+    if !is_newer(version, current) {
+        return Err("받은 앱이 지금 판보다 새 판이 아닙니다".into());
+    }
+    Ok(())
 }
 
 fn argv(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// 설치 명령들(차례대로, 인자 배열). 앞이 실패하면 멈춘다
+/// formula 설치 명령들(차례대로, 인자 배열). 앞이 실패하면 멈춘다
 pub fn install_argvs(method: InstallMethod, brew: &Path) -> Vec<Vec<String>> {
     let b = brew.to_string_lossy();
     let with = |rest: &[&str]| {
@@ -245,17 +406,9 @@ pub fn install_argvs(method: InstallMethod, brew: &Path) -> Vec<Vec<String>> {
         v
     };
     match method {
-        InstallMethod::Cask => vec![with(&["update", "--quiet"]), with(&["upgrade", "--cask", "kkaebi"])],
         InstallMethod::Formula => vec![with(&["update", "--quiet"]), with(&["upgrade", "kkaebi"])],
-        InstallMethod::Manual => Vec::new(),
+        InstallMethod::Direct | InstallMethod::Manual => Vec::new(),
     }
-}
-
-/// `brew list --cask --versions kkaebi`
-pub fn cask_probe_argv(brew: &Path) -> Vec<String> {
-    let mut v = vec![brew.to_string_lossy().into_owned()];
-    v.extend(argv(&["list", "--cask", "--versions", "kkaebi"]));
-    v
 }
 
 /// 이 프로세스가 끝난 뒤 앱을 여는 명령(셸 문자열을 잇지 않고 인자로 넘긴다)
@@ -317,8 +470,11 @@ pub fn format_date(iso: &str) -> Option<String> {
 pub enum Phase {
     /// 새 판을 알림
     Offer,
+    /// formula를 설치하는 중이거나 DMG를 받는 중
     Installing,
-    /// cask를 미리 받았거나 설치했다: 다시 시작하면 적용
+    /// 받은 앱을 확인하는 중
+    Verifying,
+    /// 새 앱을 받아 확인해 두었다: 다시 시작하거나 끝내면 바뀐다
     Ready,
     /// formula를 설치했다(다시 시작할 앱 묶음이 없다)
     Done,
@@ -328,6 +484,7 @@ pub enum Phase {
 /// 단추·키가 부르는 일
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogAction {
+    /// 설치 시작(실패 뒤 다시 시도 포함)
     Install,
     Relaunch,
     OpenPage,
@@ -344,16 +501,16 @@ pub fn buttons(phase: &Phase, method: InstallMethod) -> Vec<(&'static str, Dialo
     match phase {
         Phase::Offer => {
             let main = match method {
-                InstallMethod::Cask => ("설치하고 다시 시작", Install),
+                InstallMethod::Direct => ("업데이트하고 다시 시작", Install),
                 InstallMethod::Formula => ("설치", Install),
                 InstallMethod::Manual => ("다운로드 페이지 열기", OpenPage),
             };
             vec![("건너뛰기", Skip), ("나중에", Later), main]
         }
-        Phase::Installing => vec![("나중에", Later)],
+        Phase::Installing | Phase::Verifying => vec![("나중에", Later)],
         Phase::Ready => vec![("나중에", Later), ("다시 시작", Relaunch)],
         Phase::Done => vec![("닫기", Later)],
-        Phase::Failed(_) => vec![("나중에", Later), ("다운로드 페이지 열기", OpenPage)],
+        Phase::Failed(_) => vec![("나중에", Later), ("다운로드 페이지", OpenPage), ("다시 시도", Install)],
     }
 }
 
@@ -369,7 +526,7 @@ pub enum DialogKey {
 pub fn dialog_key(key: DialogKey, phase: &Phase, method: InstallMethod) -> DialogAction {
     match key {
         DialogKey::Escape => DialogAction::Later,
-        DialogKey::Enter if *phase == Phase::Installing => DialogAction::Swallow,
+        DialogKey::Enter if matches!(phase, Phase::Installing | Phase::Verifying) => DialogAction::Swallow,
         DialogKey::Enter => buttons(phase, method).last().map_or(DialogAction::Swallow, |b| b.1),
         DialogKey::Other => DialogAction::Swallow,
     }
@@ -388,8 +545,9 @@ pub fn status_line(phase: &Phase, method: InstallMethod) -> Option<String> {
         Phase::Installing if method == InstallMethod::Formula => {
             Some("설치 중… 소스에서 빌드하므로 오래 걸립니다".into())
         }
-        Phase::Installing => Some("설치 중…".into()),
-        Phase::Ready => Some("설치했습니다. 다시 시작하면 새 판이 됩니다".into()),
+        Phase::Installing => Some("받는 중…".into()),
+        Phase::Verifying => Some("서명과 공증을 확인하는 중…".into()),
+        Phase::Ready => Some("받아서 확인했습니다. 다시 시작하거나 끝내면 새 판이 됩니다".into()),
         Phase::Done => Some("설치했습니다. 다시 실행하면 새 판이 됩니다".into()),
         Phase::Failed(why) => Some(why.clone()),
     }
@@ -429,6 +587,8 @@ mod tests {
             published_at: "2026-12-05T00:00:00Z".into(),
             html_url: format!("https://github.com/ai-workkit/kkaebi/releases/tag/v{v}"),
             size: None,
+            url: None,
+            digest: None,
         }
     }
 
@@ -593,33 +753,55 @@ mod tests {
         let app = Path::new("/Applications/Kkaebi.app/Contents/MacOS/kkaebi");
         let cellar = Path::new("/opt/homebrew/Cellar/kkaebi/0.127.2/bin/kkaebi");
         let cellar_intel = Path::new("/usr/local/Cellar/kkaebi/0.127.2/bin/kkaebi");
-        let other = Path::new("/tmp/x/Downloads/Kkaebi.app/Contents/MacOS/kkaebi");
-        assert_eq!(install_method(app, Some(brew), true), InstallMethod::Cask);
-        // cask 목록에 없으면(손으로 끌어다 놓은 앱) 직접 설치
-        assert_eq!(install_method(app, Some(brew), false), InstallMethod::Manual);
-        assert_eq!(install_method(app, None, true), InstallMethod::Manual, "brew가 없다");
-        assert_eq!(install_method(cellar, Some(brew), false), InstallMethod::Formula);
-        assert_eq!(install_method(cellar_intel, Some(brew), false), InstallMethod::Formula);
-        assert_eq!(install_method(cellar, None, false), InstallMethod::Manual);
-        assert_eq!(install_method(other, Some(brew), true), InstallMethod::Manual);
-        // 비슷한 이름은 아니다
-        let lookalike = Path::new("/Applications/Kkaebi.app.evil/Contents/MacOS/kkaebi");
-        assert_eq!(install_method(lookalike, Some(brew), true), InstallMethod::Manual);
-        let lookalike = Path::new("/opt/homebrew/Cellar/kkaebi-extra/1/bin/kkaebi");
-        assert_eq!(install_method(lookalike, Some(brew), false), InstallMethod::Manual);
+        let yes = |_: &Path| true;
+        let direct = (InstallMethod::Direct, None);
+        assert_eq!(install_method(app, Some(brew), true, yes), direct);
+        assert_eq!(install_method(app, None, true, yes), direct, "brew가 없어도 된다");
+        let home = Path::new("/x/Apps/깨비.app/Contents/MacOS/kkaebi");
+        assert_eq!(install_method(home, None, true, yes), direct);
+        assert_eq!(
+            install_method(app, Some(brew), false, yes).0,
+            InstallMethod::Manual,
+            "macOS 밖"
+        );
+        assert_eq!(
+            install_method(app, None, true, |p| p != Path::new("/Applications")),
+            (InstallMethod::Manual, Some(WHY_NOT_WRITABLE))
+        );
+        assert_eq!(
+            install_method(app, None, true, |p| p != Path::new("/Applications/Kkaebi.app")),
+            (InstallMethod::Manual, Some(WHY_NOT_WRITABLE))
+        );
+        let moved = Path::new("/private/var/folders/x/T/AppTranslocation/1-2/d/Kkaebi.app/Contents/MacOS/kkaebi");
+        assert_eq!(
+            install_method(moved, None, true, yes),
+            (InstallMethod::Manual, Some(WHY_TRANSLOCATED))
+        );
+        assert_eq!(install_method(cellar, Some(brew), true, yes).0, InstallMethod::Formula);
+        assert_eq!(
+            install_method(cellar_intel, Some(brew), false, yes).0,
+            InstallMethod::Formula
+        );
+        assert_eq!(install_method(cellar, None, true, yes).0, InstallMethod::Manual);
+        // 묶음이 아닌 자리
+        for p in [
+            "/x/target/debug/kkaebi",
+            "/Applications/Kkaebi.app.evil/Contents/MacOS/kkaebi",
+            "/x/Kkaebi.app/MacOS/kkaebi",
+            "/opt/homebrew/Cellar/kkaebi-extra/1/bin/kkaebi",
+        ] {
+            assert_eq!(
+                install_method(Path::new(p), Some(brew), true, yes),
+                (InstallMethod::Manual, None),
+                "{p}"
+            );
+        }
     }
 
     #[test]
     fn 설치_명령은_인자_배열이고_차례가_정해져_있다() {
         let brew = Path::new("/opt/homebrew/bin/brew");
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            install_argvs(InstallMethod::Cask, brew),
-            vec![
-                s(&["/opt/homebrew/bin/brew", "update", "--quiet"]),
-                s(&["/opt/homebrew/bin/brew", "upgrade", "--cask", "kkaebi"]),
-            ]
-        );
         assert_eq!(
             install_argvs(InstallMethod::Formula, brew),
             vec![
@@ -628,10 +810,137 @@ mod tests {
             ]
         );
         assert!(install_argvs(InstallMethod::Manual, brew).is_empty());
-        assert_eq!(
-            cask_probe_argv(brew),
-            s(&["/opt/homebrew/bin/brew", "list", "--cask", "--versions", "kkaebi"])
+        assert!(install_argvs(InstallMethod::Direct, brew).is_empty());
+    }
+
+    const SHA: &str = "6bfb0b0244fe9383eb5a5507ae07841fad6e6ab6a39a61b12f376b61b8139443";
+
+    fn asset(v: &str) -> Release {
+        Release {
+            size: Some(10),
+            url: Some(format!("{DOWNLOAD_BASE}v{v}/Kkaebi-{v}.dmg")),
+            digest: Some(format!("sha256:{SHA}")),
+            ..rel(v)
+        }
+    }
+
+    #[test]
+    fn 응답의_dmg_주소와_digest를_읽는다() {
+        let json = FEED.replace(
+            r#""size": 9900000}"#,
+            &format!(
+                r#""size": 9900000, "digest": "sha256:{SHA}", "browser_download_url": "{DOWNLOAD_BASE}v0.128.0/Kkaebi-0.128.0.dmg"}}"#
+            ),
         );
+        let r = parse_feed(&json).unwrap().unwrap();
+        let plan = download_plan(&r).unwrap();
+        assert_eq!(plan.size, 9_900_000);
+        assert_eq!(plan.sha256, SHA);
+    }
+
+    #[test]
+    fn 우리_릴리스가_아닌_주소와_없는_digest는_받지_않는다() {
+        assert!(download_plan(&asset("0.128.0")).is_ok());
+        for url in [
+            "https://evil.example/ai-workkit/kkaebi/releases/download/v0.128.0/Kkaebi-0.128.0.dmg",
+            "http://github.com/ai-workkit/kkaebi/releases/download/v0.128.0/Kkaebi-0.128.0.dmg",
+            "https://github.com/evil/kkaebi/releases/download/v0.128.0/Kkaebi-0.128.0.dmg",
+            "https://github.com/ai-workkit/kkaebi/releases/download/../../../evil/x/Kkaebi-0.128.0.dmg",
+            "https://github.com/ai-workkit/kkaebi/releases/download/%2e%2e/Kkaebi-0.128.0.dmg",
+            "https://github.com/ai-workkit/kkaebi/releases/download/v0.128.0/Other-0.128.0.dmg",
+            "file:///tmp/Kkaebi-0.128.0.dmg",
+        ] {
+            let r = Release {
+                url: Some(url.into()),
+                ..asset("0.128.0")
+            };
+            assert!(download_plan(&r).is_err(), "{url}");
+        }
+        for r in [
+            Release {
+                digest: None,
+                ..asset("0.128.0")
+            },
+            Release {
+                digest: Some("sha256:abc".into()),
+                ..asset("0.128.0")
+            },
+            Release {
+                digest: Some(format!("md5:{SHA}")),
+                ..asset("0.128.0")
+            },
+            Release {
+                size: None,
+                ..asset("0.128.0")
+            },
+            Release {
+                size: Some(DMG_MAX_BYTES + 1),
+                ..asset("0.128.0")
+            },
+        ] {
+            assert!(download_plan(&r).is_err(), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn 받은_파일은_크기와_sha256이_모두_맞아야_한다() {
+        let plan = download_plan(&asset("0.128.0")).unwrap();
+        assert!(check_download(&plan, 10, &format!("{SHA}  /x/y.dmg\n")).is_ok());
+        assert!(check_download(&plan, 9, &format!("{SHA}  x")).is_err());
+        assert!(check_download(&plan, 10, &format!("{}  x", "0".repeat(64))).is_err());
+        assert!(check_download(&plan, 10, "").is_err());
+    }
+
+    #[test]
+    fn dmg_받기는_https만_쓰고_상한이_있다() {
+        let plan = download_plan(&asset("0.128.0")).unwrap();
+        let a = download_curl_argv(&plan, "0.127.2", Path::new("/s/x.dmg"));
+        assert_eq!(a[0], "-q", "-q는 첫 인자여야 curlrc를 읽지 않는다");
+        let pair = |k: &str| a.iter().position(|x| x == k).map(|i| a[i + 1].as_str());
+        assert_eq!(pair("--proto"), Some("=https"));
+        assert_eq!(pair("--proto-redir"), Some("=https"));
+        assert_eq!(pair("--max-filesize"), Some("10"));
+        assert_eq!(pair("--max-time"), Some("600"));
+        assert_eq!(pair("-o"), Some("/s/x.dmg"));
+        assert_eq!(a.last(), Some(&plan.url));
+    }
+
+    #[test]
+    fn 서명_요구는_팀과_식별자와_developer_id를_본다() {
+        let r = code_requirement();
+        assert!(r.starts_with("=anchor apple generic"), "{r}");
+        assert!(r.contains("identifier \"com.dj258255.kkaebi\""), "{r}");
+        assert!(r.contains("certificate leaf[subject.OU] = \"KR8RWBD6SY\""), "{r}");
+        assert!(r.contains("1.2.840.113635.100.6.1.13"), "{r}");
+    }
+
+    #[test]
+    fn 공증은_출처_줄까지_본다() {
+        let ok = "/x/Kkaebi.app: accepted\nsource=Notarized Developer ID\norigin=…\n";
+        assert!(notarized(true, ok));
+        assert!(!notarized(false, ok));
+        assert!(!notarized(true, "accepted\nsource=Developer ID\n"));
+        assert!(!notarized(true, "accepted\noverride=security disabled\n"));
+    }
+
+    #[test]
+    fn 준비한_앱은_식별자와_판이_맞고_더_새것이어야_한다() {
+        let ok = check_staged(BUNDLE_ID, "0.128.0", "0.128.0", "0.127.2");
+        assert!(ok.is_ok());
+        assert!(check_staged("com.evil.app", "0.128.0", "0.128.0", "0.127.2").is_err());
+        assert!(
+            check_staged(BUNDLE_ID, "0.128.1", "0.128.0", "0.127.2").is_err(),
+            "알린 판과 다름"
+        );
+        assert!(
+            check_staged(BUNDLE_ID, "0.128.0", "0.128.0", "0.128.0").is_err(),
+            "같은 판"
+        );
+        assert!(
+            check_staged(BUNDLE_ID, "0.127.0", "0.127.0", "0.127.2").is_err(),
+            "낮은 판"
+        );
+        assert!(check_staged(BUNDLE_ID, "", "0.128.0", "0.127.2").is_err());
     }
 
     #[test]
@@ -688,8 +997,12 @@ mod tests {
         use DialogAction::*;
         let labels = |p: &Phase, m| buttons(p, m).into_iter().map(|b| b.0).collect::<Vec<_>>();
         assert_eq!(
-            buttons(&Phase::Offer, InstallMethod::Cask),
-            [("건너뛰기", Skip), ("나중에", Later), ("설치하고 다시 시작", Install)]
+            buttons(&Phase::Offer, InstallMethod::Direct),
+            [
+                ("건너뛰기", Skip),
+                ("나중에", Later),
+                ("업데이트하고 다시 시작", Install)
+            ]
         );
         assert_eq!(
             labels(&Phase::Offer, InstallMethod::Formula),
@@ -703,22 +1016,22 @@ mod tests {
                 ("다운로드 페이지 열기", OpenPage)
             ]
         );
-        assert_eq!(buttons(&Phase::Installing, InstallMethod::Cask), [("나중에", Later)]);
+        assert_eq!(buttons(&Phase::Installing, InstallMethod::Direct), [("나중에", Later)]);
         assert_eq!(
-            buttons(&Phase::Ready, InstallMethod::Cask),
+            buttons(&Phase::Ready, InstallMethod::Direct),
             [("나중에", Later), ("다시 시작", Relaunch)]
         );
         assert_eq!(buttons(&Phase::Done, InstallMethod::Formula), [("닫기", Later)]);
         assert_eq!(
-            buttons(&Phase::Failed("x".into()), InstallMethod::Cask),
-            [("나중에", Later), ("다운로드 페이지 열기", OpenPage)]
+            buttons(&Phase::Failed("x".into()), InstallMethod::Direct),
+            [("나중에", Later), ("다운로드 페이지", OpenPage), ("다시 시도", Install)]
         );
     }
 
     #[test]
     fn esc는_나중에_enter는_설치이고_다른_키는_삼킨다() {
         use DialogAction::*;
-        let m = InstallMethod::Cask;
+        let m = InstallMethod::Direct;
         assert_eq!(dialog_key(DialogKey::Escape, &Phase::Offer, m), Later);
         assert_eq!(dialog_key(DialogKey::Escape, &Phase::Installing, m), Later);
         assert_eq!(dialog_key(DialogKey::Enter, &Phase::Offer, m), Install);
@@ -732,7 +1045,7 @@ mod tests {
             Swallow,
             "설치 중에는 Enter가 아무 일도 하지 않는다"
         );
-        assert_eq!(dialog_key(DialogKey::Enter, &Phase::Failed("x".into()), m), OpenPage);
+        assert_eq!(dialog_key(DialogKey::Enter, &Phase::Failed("x".into()), m), Install);
         assert_eq!(
             dialog_key(DialogKey::Enter, &Phase::Done, InstallMethod::Formula),
             Later
@@ -760,14 +1073,15 @@ mod tests {
 
     #[test]
     fn 단계_줄() {
-        let m = InstallMethod::Cask;
+        let m = InstallMethod::Direct;
         assert_eq!(status_line(&Phase::Offer, m), None);
         assert!(
             status_line(&Phase::Offer, InstallMethod::Formula)
                 .unwrap()
                 .contains("오래")
         );
-        assert!(status_line(&Phase::Installing, m).unwrap().starts_with("설치 중"));
+        assert!(status_line(&Phase::Installing, m).unwrap().starts_with("받는 중"));
+        assert!(status_line(&Phase::Verifying, m).unwrap().contains("확인"));
         assert!(status_line(&Phase::Ready, m).unwrap().contains("다시 시작"));
         assert_eq!(
             status_line(&Phase::Failed("brew 오류".into()), m).as_deref(),
