@@ -46,6 +46,8 @@ pub struct Tools {
     plutil: PathBuf,
     shasum: PathBuf,
     sw_vers: PathBuf,
+    /// 준비 폴더의 사본을 앱 목록에서 뺀다. 문서에 없는 시스템 도구라 없을 수 있다
+    lsregister: PathBuf,
     /// DMG를 받아 붙이는 임시 폴더를 만들 곳. 앱이 든 볼륨이 아니라 이 컴퓨터의 임시 폴더
     work_root: PathBuf,
     /// `curl`(자체 상한) 밖의 명령 하나가 쓸 수 있는 시간
@@ -65,6 +67,7 @@ impl Tools {
             plutil: "/usr/bin/plutil".into(),
             shasum: "/usr/bin/shasum".into(),
             sw_vers: "/usr/bin/sw_vers".into(),
+            lsregister: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister".into(),
             work_root: std::env::temp_dir(),
             limit: Duration::from_secs(120),
             exit_limit: Duration::from_secs(15),
@@ -521,6 +524,21 @@ mod imp {
         }
     }
 
+    /// 곧 지울 사본을 LaunchServices의 앱 목록에서 뺀다(#1233). 식별자가 설치한 앱과 같아, 남으면 `open -b`와
+    /// 기본 앱 선택에 낄 수 있다. 못 빼도 업데이트와 정리는 이어 간다. 주 스레드에서도 불려 짧은 상한을 쓴다
+    fn unregister(tools: &Tools, app: &Path) {
+        if !real_dir(app) || !tools.lsregister.exists() {
+            return;
+        }
+        let limit = tools.limit.min(tools.exit_limit);
+        let why = match run(&tools.lsregister, args!["-u", app], limit) {
+            Ok(out) if out.status.success() => return,
+            Ok(out) => format!("{} {}", out.status, String::from_utf8_lossy(&out.stderr).trim()),
+            Err(why) => why,
+        };
+        log::warn!("업데이트: 준비 폴더의 앱을 앱 목록에서 빼지 못했습니다: {why}");
+    }
+
     /// 우리가 만든 준비 폴더 하나를 지운다. 이름이 다르거나, 심볼릭 링크이거나, 남의 것이면 건드리지 않는다.
     /// 기록에서 빼도 되면 `true`
     fn remove_staging(tools: &Tools, staging: &Path) -> bool {
@@ -548,6 +566,7 @@ mod imp {
                 return false;
             }
         }
+        unregister(tools, &staging.join(APP_NAME));
         match std::fs::remove_dir_all(staging) {
             Ok(()) => true,
             Err(e) => {
@@ -663,6 +682,13 @@ mod tests {
             "grep -q \"^$2=\" \"$6\" || exit 1\ngrep \"^$2=\" \"$6\" | cut -d= -f2",
         );
         script(&bin.join("sw_vers"), "echo 15.1");
+        // 부를 때의 인자와 그 앱의 판(지운 뒤면 `없음`)을 적는다
+        script(
+            &bin.join("lsregister"),
+            &format!(
+                "echo \"$1 $2 $(cat \"$2/Contents/MacOS/kkaebi\" 2>/dev/null || echo 없음)\" >> '{r}/unregistered'"
+            ),
+        );
         std::fs::create_dir_all(root.join("tmp")).unwrap();
         let tools = Tools {
             curl: bin.join("curl"),
@@ -673,6 +699,7 @@ mod tests {
             plutil: bin.join("plutil"),
             shasum: "/usr/bin/shasum".into(),
             sw_vers: bin.join("sw_vers"),
+            lsregister: bin.join("lsregister"),
             work_root: root.join("tmp"),
             limit: Duration::from_secs(30),
             exit_limit: Duration::from_secs(30),
@@ -733,6 +760,22 @@ mod tests {
             self.no_work_left();
         }
 
+        /// 가짜 `lsregister`가 받은 부름을 꺼낸다: 준비 폴더 이름의 번호는 뺀 `(인자, 그때 있던 앱의 판)`
+        fn unregistered(&self) -> Vec<(String, String)> {
+            let log = self.root.join("unregistered");
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let _ = std::fs::remove_file(log);
+            let apps = self.root.join("apps").display().to_string();
+            text.lines()
+                .map(|l| {
+                    let (args, version) = l.rsplit_once(' ').unwrap();
+                    let (head, rest) = args.split_once(".kkaebi-update-").unwrap();
+                    let app = rest.split_once('/').unwrap().1;
+                    (format!("{}<준비>/{app}", head.replace(&apps, "<apps>")), version.into())
+                })
+                .collect()
+        }
+
         fn no_work_left(&self) {
             assert_eq!(std::fs::read_dir(self.root.join("tmp")).unwrap().count(), 0);
         }
@@ -757,6 +800,64 @@ mod tests {
         cleanup(&f.tools, &f.state);
         assert!(f.leftovers().is_empty());
         assert_eq!(take_error(&f.state), None);
+    }
+
+    #[test]
+    fn 준비_폴더를_지우기_전에_그_안의_앱만_등록을_푼다() {
+        let f = fix("unregister");
+        let once = |version: &str| vec![("-u <apps>/<준비>/Kkaebi.app".to_string(), version.to_string())];
+
+        // 받은 앱이 확인에서 떨어졌다
+        make_app(&f.root.join("dmg/Kkaebi.app"), NEW, None);
+        f.rejected(&f.release(), "서명");
+        assert_eq!(f.unregistered(), once(NEW));
+        make_app(&f.root.join("dmg/Kkaebi.app"), NEW, Some("KR8RWBD6SY"));
+
+        // 준비물을 버린다
+        let p = f.prepare(&f.release()).unwrap();
+        assert_eq!(f.unregistered(), [], "교체를 기다리는 사본은 아직 지우지 않는다");
+        discard(&f.tools, p);
+        assert_eq!(f.unregistered(), once(NEW));
+
+        // 교체 직전 확인에서 떨어졌다
+        let p = f.prepare(&f.release()).unwrap();
+        std::fs::write(p.staging.join("Kkaebi.app/Contents/sig"), "ZZZZZZZZZZ").unwrap();
+        apply(&f.tools, p, CURRENT, &f.state).unwrap_err();
+        assert_eq!(f.unregistered(), once(NEW));
+
+        // 맞바꾼 뒤에는 준비 폴더에 옛 묶음이 있고, 다음 실행이 지운다
+        let p = f.prepare(&f.release()).unwrap();
+        apply(&f.tools, p, CURRENT, &f.state).unwrap();
+        assert_eq!(f.unregistered(), []);
+        cleanup(&f.tools, &f.state);
+        assert_eq!(f.unregistered(), once(CURRENT));
+        assert_eq!(f.installed(), NEW);
+        assert!(f.leftovers().is_empty());
+    }
+
+    #[test]
+    fn 등록을_풀지_못해도_준비_폴더는_지운다() {
+        let mut f = fix("unregister-fail");
+        script(&f.tools.lsregister, "exit 1");
+        discard(&f.tools, f.prepare(&f.release()).unwrap());
+        assert!(f.leftovers().is_empty());
+
+        // 멈추면 끝낼 때의 짧은 상한에서 끊는다. 끊지 않으면 끝까지 돌아 `waited`가 생긴다
+        let p = f.prepare(&f.release()).unwrap();
+        f.tools.limit = Duration::from_secs(600);
+        f.tools.exit_limit = Duration::from_secs(1);
+        let r = f.root.display().to_string();
+        script(&f.tools.lsregister, &format!("sleep 20; echo > '{r}/waited'"));
+        discard(&f.tools, p);
+        assert!(f.leftovers().is_empty());
+        assert!(!f.root.join("waited").exists(), "상한에서 끊지 않았다");
+
+        // 도구가 없는 판
+        f.tools.exit_limit = Duration::from_secs(30);
+        let p = f.prepare(&f.release()).unwrap();
+        std::fs::remove_file(&f.tools.lsregister).unwrap();
+        discard(&f.tools, p);
+        assert!(f.leftovers().is_empty());
     }
 
     #[test]
